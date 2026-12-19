@@ -50,14 +50,14 @@ func init() {
 
 // HTTP HTTP代理结构体
 type HTTP struct {
-	Name            string
-	Server          string
-	Port            interface{}
-	Username        string
-	Password        string
-	TLS             bool
-	SkipCertVerify  bool
-	SNI             string
+	Name           string
+	Server         string
+	Port           interface{}
+	Username       string
+	Password       string
+	TLS            bool
+	SkipCertVerify bool
+	SNI            string
 }
 
 // IsHTTPLink 判断链接是否是HTTP/HTTPS代理节点链接
@@ -66,38 +66,38 @@ func IsHTTPLink(link string) bool {
 	if !strings.HasPrefix(strings.ToLower(link), "http://") && !strings.HasPrefix(strings.ToLower(link), "https://") {
 		return false
 	}
-	
+
 	// 尝试解析为HTTP/HTTPS代理节点
 	_, err := DecodeHTTPURL(link)
 	if err != nil {
 		return false
 	}
-	
+
 	// 进一步验证：HTTP/HTTPS代理节点必须包含有效的服务器地址和端口
 	// 订阅转换链接通常不包含@符号（或者@符号后面不是有效的host:port格式）
 	u, err := url.Parse(link)
 	if err != nil {
 		return false
 	}
-	
+
 	// 检查是否有有效的host和port
 	host, port, err := net.SplitHostPort(u.Host)
 	if err != nil {
 		// 如果没有端口，可能是订阅转换链接
 		return false
 	}
-	
+
 	// 检查host是否为空
 	if host == "" {
 		return false
 	}
-	
+
 	// 检查port是否为有效数字
 	portNum, err := strconv.Atoi(port)
 	if err != nil || portNum <= 0 || portNum > 65535 {
 		return false
 	}
-	
+
 	return true
 }
 
@@ -182,7 +182,7 @@ func EncodeHTTPURL(h HTTP) string {
 
 	u := url.URL{
 		Scheme:   scheme,
-		Host:     fmt.Sprintf("%s:%s", h.Server, utils.GetPortString(h.Port)),
+		Host:     formatURLHostPort(h.Server, utils.GetPortString(h.Port)),
 		Fragment: h.Name,
 	}
 

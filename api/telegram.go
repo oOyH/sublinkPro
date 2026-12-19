@@ -112,6 +112,7 @@ func TestTelegramConnection(c *gin.Context) {
 		utils.FailWithMsg(c, "连接失败: "+err.Error())
 		return
 	}
+	defer testBot.Stop()
 
 	// 如果有 ChatID，发送测试消息
 	if req.ChatId != 0 {

@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/component/proxydialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/constant"
 	"gopkg.in/yaml.v3"
+	"sync"
 )
 
 var defaultQualityCheckURLs = []string{
@@ -39,48 +41,125 @@ func SetIPv6(enable bool) {
 	resolver.DisableIPv6 = !enable
 }
 
-// GetMihomoAdapter creates a Mihomo Proxy Adapter from a node link
-func GetMihomoAdapter(nodeLink string) (constant.Proxy, error) {
-	// 1. Parse node link to Proxy struct
-	// We use a default OutputConfig as we only need the proxy connection info
+// ownedChainedProxy 包装带前置代理链的目标适配器，确保关闭时逆序释放全部前置代理资源。
+type ownedChainedProxy struct {
+	constant.Proxy
+	dialers   []constant.Proxy
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (p *ownedChainedProxy) Close() error {
+	p.closeOnce.Do(func() {
+		err := p.Proxy.Close()
+		for i := len(p.dialers) - 1; i >= 0; i-- {
+			if closeErr := p.dialers[i].Close(); err == nil && closeErr != nil {
+				err = closeErr
+			}
+		}
+		p.closeErr = err
+	})
+	return p.closeErr
+}
+
+func linkToMihomoProxyMap(nodeLink string) (map[string]interface{}, error) {
 	outputConfig := protocol.OutputConfig{
 		Udp:  true,
-		Cert: true, // Skip cert verify by default for better compatibility? Or false?
+		Cert: true,
 	}
-
-	// Parse the link to get basic info
-	// We need to construct a Urls struct
-	_, err := url.Parse(nodeLink)
-	if err != nil {
+	if _, err := url.Parse(nodeLink); err != nil {
 		return nil, fmt.Errorf("parse link error: %v", err)
 	}
-
-	// We need to handle the case where ParseNodeLink might be better, but LinkToProxy expects Urls struct
-	// LinkToProxy handles various protocols
 	proxyStruct, err := protocol.LinkToProxy(protocol.Urls{Url: nodeLink}, outputConfig)
 	if err != nil {
 		return nil, fmt.Errorf("convert link to proxy error: %v", err)
 	}
-
-	// 2. Convert Proxy struct to map[string]interface{} via YAML
-	// This is because adapter.ParseProxy expects a map
 	yamlBytes, err := yaml.Marshal(proxyStruct)
 	if err != nil {
 		return nil, fmt.Errorf("marshal proxy error: %v", err)
 	}
-
 	var proxyMap map[string]interface{}
-	err = yaml.Unmarshal(yamlBytes, &proxyMap)
-	if err != nil {
+	if err := yaml.Unmarshal(yamlBytes, &proxyMap); err != nil {
 		return nil, fmt.Errorf("unmarshal proxy map error: %v", err)
 	}
+	return proxyMap, nil
+}
 
-	// 3. Create Mihomo Proxy Adapter
+// GetMihomoAdapter creates a Mihomo Proxy Adapter from a node link
+func GetMihomoAdapter(nodeLink string) (constant.Proxy, error) {
+	proxyMap, err := linkToMihomoProxyMap(nodeLink)
+	if err != nil {
+		return nil, err
+	}
 	proxyAdapter, err := adapter.ParseProxy(proxyMap)
 	if err != nil {
 		return nil, fmt.Errorf("create mihomo adapter error: %v", err)
 	}
 	return proxyAdapter, nil
+}
+
+// GetMihomoAdapterWithDialer 创建带单跳前置代理的 Mihomo Proxy Adapter。
+func GetMihomoAdapterWithDialer(nodeLink, dialerLink string) (constant.Proxy, error) {
+	if strings.TrimSpace(dialerLink) == "" {
+		return GetMihomoAdapter(nodeLink)
+	}
+	return GetMihomoAdapterWithDialerChain(nodeLink, []string{dialerLink})
+}
+
+// GetMihomoAdapterWithDialerChain 按从最外层入口到直接前置代理的顺序构建链式 Mihomo Proxy Adapter。
+// 调用返回的 Proxy.Close() 时会自动级联关闭整条前置代理链。
+func GetMihomoAdapterWithDialerChain(nodeLink string, dialerLinks []string) (constant.Proxy, error) {
+	filtered := make([]string, 0, len(dialerLinks))
+	for _, link := range dialerLinks {
+		if trimmed := strings.TrimSpace(link); trimmed != "" {
+			filtered = append(filtered, trimmed)
+		}
+	}
+	if len(filtered) == 0 {
+		return GetMihomoAdapter(nodeLink)
+	}
+
+	builtDialers := make([]constant.Proxy, 0, len(filtered))
+	closeBuilt := func() {
+		for i := len(builtDialers) - 1; i >= 0; i-- {
+			_ = builtDialers[i].Close()
+		}
+	}
+
+	var prevDialer constant.Dialer
+	for idx, dialerLink := range filtered {
+		dialerMap, err := linkToMihomoProxyMap(dialerLink)
+		if err != nil {
+			closeBuilt()
+			return nil, fmt.Errorf("parse dialer[%d] error: %v", idx, err)
+		}
+		var opts []adapter.ProxyOption
+		if prevDialer != nil {
+			opts = append(opts, adapter.WithDialerForAPI(prevDialer))
+		}
+		hopAdapter, err := adapter.ParseProxy(dialerMap, opts...)
+		if err != nil {
+			closeBuilt()
+			return nil, fmt.Errorf("create dialer[%d] adapter error: %v", idx, err)
+		}
+		builtDialers = append(builtDialers, hopAdapter)
+		prevDialer = proxydialer.New(hopAdapter, false)
+	}
+
+	proxyMap, err := linkToMihomoProxyMap(nodeLink)
+	if err != nil {
+		closeBuilt()
+		return nil, err
+	}
+	proxyAdapter, err := adapter.ParseProxy(proxyMap, adapter.WithDialerForAPI(prevDialer))
+	if err != nil {
+		closeBuilt()
+		return nil, fmt.Errorf("create mihomo adapter with dialer error: %v", err)
+	}
+	return &ownedChainedProxy{
+		Proxy:   proxyAdapter,
+		dialers: builtDialers,
+	}, nil
 }
 
 // MihomoDelayWithAdapter 使用 Mihomo 内置 URLTest 进行延迟测试
@@ -133,6 +212,7 @@ func MihomoDelayTest(
 	landingIPUrl string,
 	detectQuality bool,
 	qualityURL string,
+	dialerLinks ...string,
 ) (latency int, landingIP string, quality *QualityCheckResult, err error) {
 	// Recover from any panics
 	defer func() {
@@ -148,11 +228,12 @@ func MihomoDelayTest(
 		testUrl = "http://cp.cloudflare.com/generate_204"
 	}
 
-	// 创建 adapter
-	proxyAdapter, err := GetMihomoAdapter(nodeLink)
+	// 创建 adapter（支持可选前置代理链）
+	proxyAdapter, err := GetMihomoAdapterWithDialerChain(nodeLink, dialerLinks)
 	if err != nil {
 		return 0, "", nil, err
 	}
+	defer func() { _ = proxyAdapter.Close() }()
 
 	// 执行延迟测试（使用 URLTest）
 	latency, err = MihomoDelayWithAdapter(proxyAdapter, testUrl, timeout, includeHandshake)
@@ -198,6 +279,7 @@ func MihomoSpeedTest(
 	qualityURL string,
 	speedRecordMode string,
 	peakSampleInterval int,
+	dialerLinks ...string,
 ) (speed float64, latency int, bytesDownloaded int64, landingIP string, quality *QualityCheckResult, err error) {
 	// Recover from any panics and return error with zero values
 	defer func() {
@@ -221,10 +303,11 @@ func MihomoSpeedTest(
 		peakSampleInterval = 200
 	}
 
-	proxyAdapter, err := GetMihomoAdapter(nodeLink)
+	proxyAdapter, err := GetMihomoAdapterWithDialerChain(nodeLink, dialerLinks)
 	if err != nil {
 		return 0, 0, 0, "", nil, err
 	}
+	defer func() { _ = proxyAdapter.Close() }()
 
 	// 4. Perform Speed Test
 	// We will try to download from testUrl
@@ -267,11 +350,7 @@ func MihomoSpeedTest(
 		return 0, 0, 0, "", nil, fmt.Errorf("dial error: %v", err)
 	}
 	// Close connection asynchronously to avoid blocking if it hangs
-	defer func() {
-		go func() {
-			_ = conn.Close()
-		}()
-	}()
+	defer func() { _ = conn.Close() }()
 
 	// Calculate latency
 	latency = int(time.Since(start).Milliseconds())
@@ -286,39 +365,8 @@ func MihomoSpeedTest(
 	// We need to use the connection to send the request
 	// Better approach: Use http.Client with a custom Transport that uses the proxy adapter.
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				// Recover from panics in DialContext
-				defer func() {
-					if r := recover(); r != nil {
-						err = fmt.Errorf("panic in DialContext: %v", r)
-					}
-				}()
-
-				// Re-parse addr to get host and port for metadata
-				h, pStr, splitErr := net.SplitHostPort(addr)
-				if splitErr != nil {
-					return nil, fmt.Errorf("split host port error: %v", splitErr)
-				}
-
-				pUint, parseErr := strconv.ParseUint(pStr, 10, 16)
-				if parseErr != nil {
-					return nil, fmt.Errorf("invalid port string: %v", parseErr)
-				}
-				p := uint16(pUint)
-
-				md := &constant.Metadata{
-					Host:    h,
-					DstPort: p,
-					Type:    constant.HTTP,
-				}
-				return proxyAdapter.DialContext(ctx, md)
-			},
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		Timeout: timeout,
-	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
+	defer utils.CloseHTTPClient(client)
 
 	resp, err := client.Get(testUrl)
 	if err != nil {
@@ -469,31 +517,8 @@ func fetchLandingIPWithAdapter(proxyAdapter constant.Proxy, ipUrl string) string
 	defer cancel()
 
 	// 复用proxyAdapter创建HTTP client
-	client := &http.Client{
-		Transport: &http.Transport{
-			ForceAttemptHTTP2: true,
-			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-				h, pStr, splitErr := net.SplitHostPort(addr)
-				if splitErr != nil {
-					return nil, splitErr
-				}
-
-				pUint, parseErr := strconv.ParseUint(pStr, 10, 16)
-				if parseErr != nil {
-					return nil, parseErr
-				}
-
-				md := &constant.Metadata{
-					Host:    h,
-					DstPort: uint16(pUint),
-					Type:    constant.HTTP,
-				}
-				return proxyAdapter.DialContext(dialCtx, md)
-			},
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		Timeout: 3 * time.Second,
-	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, 3*time.Second, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
+	defer utils.CloseHTTPClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", ipUrl, nil)
 	if err != nil {
@@ -533,28 +558,8 @@ func fetchQuality(proxyAdapter constant.Proxy, qualityURL string) *QualityCheckR
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-				h, pStr, splitErr := net.SplitHostPort(addr)
-				if splitErr != nil {
-					return nil, splitErr
-				}
-				pUint, parseErr := strconv.ParseUint(pStr, 10, 16)
-				if parseErr != nil {
-					return nil, parseErr
-				}
-				md := &constant.Metadata{
-					Host:    h,
-					DstPort: uint16(pUint),
-					Type:    constant.HTTP,
-				}
-				return proxyAdapter.DialContext(dialCtx, md)
-			},
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		Timeout: 5 * time.Second,
-	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, 5*time.Second, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
+	defer utils.CloseHTTPClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", qualityURL, nil)
 	if err != nil {

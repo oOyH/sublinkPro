@@ -43,10 +43,15 @@ export default function ClientUrlsDialog({
     border: '1px solid',
     borderColor: rowBorder,
     bgcolor: mutedPanelSurface,
+    transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease, background-color 0.18s ease, border-color 0.18s ease',
     '&:hover': {
-      color: primaryText,
-      bgcolor: withAlpha(palette.primary.main, isDark ? 0.14 : 0.06),
-      borderColor: withAlpha(palette.primary.main, isDark ? 0.26 : 0.14)
+      color: palette.primary.main,
+      bgcolor: withAlpha(palette.primary.main, isDark ? 0.16 : 0.08),
+      borderColor: withAlpha(palette.primary.main, isDark ? 0.34 : 0.2),
+      transform: 'translateY(-1px)'
+    },
+    '&:active': {
+      transform: 'translateY(0) scale(0.95)'
     }
   };
 
@@ -130,7 +135,14 @@ export default function ClientUrlsDialog({
                   borderRadius: 2.5,
                   bgcolor: nestedPanelSurface,
                   border: '1px solid',
-                  borderColor: rowBorder
+                  borderColor: rowBorder,
+                  transition: 'border-color 0.18s ease, box-shadow 0.18s ease',
+                  '&:hover': {
+                    borderColor: withAlpha(palette.primary.main, isDark ? 0.32 : 0.2),
+                    boxShadow: isDark
+                      ? `0 6px 16px ${withAlpha(theme.palette.common.black, 0.2)}`
+                      : `0 4px 12px ${withAlpha(theme.palette.common.black, 0.05)}`
+                  }
                 }}
               >
                 <Chip

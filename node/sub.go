@@ -9,18 +9,20 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sublink/internal/yamlutil"
 	"sublink/models"
 	"sublink/node/protocol"
 	"sublink/services/mihomo"
 	"sublink/services/notifications"
 	"sublink/utils"
+	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/constant"
 	"gopkg.in/yaml.v3"
 )
 
@@ -44,6 +46,13 @@ func (n *NoOpTaskReporter) UpdateTotal(total int)                               
 func (n *NoOpTaskReporter) ReportProgress(current int, currentItem string, result interface{}) {}
 func (n *NoOpTaskReporter) ReportComplete(message string, result interface{})                  {}
 func (n *NoOpTaskReporter) ReportFail(errMsg string)                                           {}
+
+const (
+	// providerResponseSizeLimit 限制单个 provider 响应体大小，兼顾大型机场节点列表与内存上界。
+	providerResponseSizeLimit int64 = 16 << 20
+	// selectedProviderCountLimit 限制单次订阅展开的 provider 数量，避免异常配置触发无界外部请求。
+	selectedProviderCountLimit = 64
+)
 
 // UsageInfo 订阅用量信息（从 subscription-userinfo header 解析）
 type UsageInfo struct {
@@ -116,7 +125,345 @@ func FailedUsageInfo() *UsageInfo {
 }
 
 type ClashConfig struct {
+	Proxies            []protocol.Proxy              `yaml:"proxies"`
+	ProxyProviders     map[string]ClashProxyProvider `yaml:"proxy-providers"`
+	ProxyProviderOrder []string                      `yaml:"-"`
+	ProxyGroups        []ClashProxyGroup             `yaml:"proxy-groups"`
+	incompleteLinks    bool
+}
+
+type ClashProxyProvider struct {
+	Type    string           `yaml:"type"`
+	URL     string           `yaml:"url"`
 	Proxies []protocol.Proxy `yaml:"proxies"`
+}
+
+type ClashProxyGroup struct {
+	Use                 []string `yaml:"use"`
+	IncludeAll          bool     `yaml:"include-all"`
+	IncludeAllProviders bool     `yaml:"include-all-providers"`
+}
+
+func (g *ClashProxyGroup) UnmarshalYAML(value *yaml.Node) error {
+	type groupAlias ClashProxyGroup
+	var decoded groupAlias
+	if err := yamlutil.DecodeWithStringBools(value, &decoded); err != nil {
+		return err
+	}
+	*g = ClashProxyGroup(decoded)
+	return nil
+}
+
+type namedClashProxyProvider struct {
+	Name     string
+	Provider ClashProxyProvider
+}
+
+func (c *ClashConfig) UnmarshalYAML(value *yaml.Node) error {
+	type rawClashConfig struct {
+		Proxies        []protocol.Proxy              `yaml:"proxies"`
+		ProxyProviders map[string]ClashProxyProvider `yaml:"proxy-providers"`
+		ProxyGroups    []ClashProxyGroup             `yaml:"proxy-groups"`
+	}
+
+	var raw rawClashConfig
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+
+	c.Proxies = raw.Proxies
+	c.ProxyProviders = raw.ProxyProviders
+	c.ProxyGroups = raw.ProxyGroups
+	c.ProxyProviderOrder = orderedClashProxyProviderNames(value)
+	return nil
+}
+
+func orderedClashProxyProviderNames(value *yaml.Node) []string {
+	if value.Kind == yaml.DocumentNode && len(value.Content) > 0 {
+		value = value.Content[0]
+	}
+	if value.Kind != yaml.MappingNode {
+		return nil
+	}
+
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		if value.Content[i].Value != "proxy-providers" {
+			continue
+		}
+		providersNode := value.Content[i+1]
+		if providersNode.Kind != yaml.MappingNode {
+			return nil
+		}
+
+		providerNames := make([]string, 0, len(providersNode.Content)/2)
+		for j := 0; j+1 < len(providersNode.Content); j += 2 {
+			providerNames = append(providerNames, strings.TrimSpace(providersNode.Content[j].Value))
+		}
+		return providerNames
+	}
+
+	return nil
+}
+
+// parseSubscriptionLinkProxies 解析 Base64 或明文链接订阅；返回已解析节点以及是否存在无法解析的行。
+func parseSubscriptionLinkProxies(data []byte) ([]protocol.Proxy, bool) {
+	decodedBytes, errB64 := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	if errB64 != nil {
+		decodedBytes, errB64 = base64.RawStdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	}
+	if errB64 == nil {
+		if proxies, incomplete := parsePlainSubscriptionLinkProxies(decodedBytes); len(proxies) > 0 {
+			return proxies, incomplete
+		}
+	}
+	return parsePlainSubscriptionLinkProxies(data)
+}
+
+func parsePlainSubscriptionLinkProxies(data []byte) ([]protocol.Proxy, bool) {
+	proxies := make([]protocol.Proxy, 0)
+	incomplete := false
+	lines := strings.Split(string(data), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		proxy, errP := protocol.LinkToProxy(protocol.Urls{Url: line}, protocol.OutputConfig{})
+		if errP == nil {
+			proxies = append(proxies, proxy)
+		} else {
+			incomplete = true
+		}
+	}
+	return proxies, incomplete
+}
+
+func expandClashProxyProviders(ctx context.Context, client *http.Client, rootSubscriptionURL string, config *ClashConfig, userAgent string) error {
+	providers := selectClashProxyProviders(config)
+	if len(providers) == 0 {
+		return nil
+	}
+	if len(providers) > selectedProviderCountLimit {
+		return fmt.Errorf("proxy-providers 数量过多: %d，最多允许 %d 个", len(providers), selectedProviderCountLimit)
+	}
+
+	providerErrors := make([]string, 0)
+	for _, item := range providers {
+		if len(item.Provider.Proxies) > 0 {
+			config.Proxies = append(config.Proxies, item.Provider.Proxies...)
+			continue
+		}
+
+		// 机场订阅导入只展开远端 http provider，不实现本地 file、缓存或 health-check 等 mihomo 运行时语义。
+		if !strings.EqualFold(strings.TrimSpace(item.Provider.Type), "http") {
+			continue
+		}
+
+		providerURL := strings.TrimSpace(item.Provider.URL)
+		if providerURL == "" {
+			providerErrors = append(providerErrors, fmt.Sprintf("%s: 缺少 URL", item.Name))
+			continue
+		}
+
+		providerProxies, err := fetchClashProxyProvider(ctx, client, item.Name, providerURL, userAgent)
+		config.Proxies = append(config.Proxies, providerProxies...)
+		if err != nil {
+			utils.Warn("proxy-provider【%s】获取或解析失败: %v", item.Name, err)
+			providerErrors = append(providerErrors, fmt.Sprintf("%s: %v", item.Name, err))
+		}
+	}
+
+	if len(providerErrors) > 0 {
+		return fmt.Errorf("proxy-providers 解析失败: %s", strings.Join(providerErrors, "; "))
+	}
+	return nil
+}
+
+func selectClashProxyProviders(config *ClashConfig) []namedClashProxyProvider {
+	if config == nil || len(config.ProxyProviders) == 0 {
+		return nil
+	}
+
+	includeAllProviders := false
+	referencedNames := make([]string, 0)
+	for _, group := range config.ProxyGroups {
+		if group.IncludeAll || group.IncludeAllProviders {
+			includeAllProviders = true
+		}
+		for _, providerName := range group.Use {
+			providerName = strings.TrimSpace(providerName)
+			if providerName != "" {
+				referencedNames = append(referencedNames, providerName)
+			}
+		}
+	}
+
+	if includeAllProviders || len(referencedNames) == 0 {
+		referencedNames = orderedClashProviderNames(config)
+	}
+
+	providers := make([]namedClashProxyProvider, 0, len(referencedNames))
+	seenNames := make(map[string]bool, len(referencedNames))
+	seenURLs := make(map[string]bool, len(referencedNames))
+	for _, providerName := range referencedNames {
+		provider, ok := config.ProxyProviders[providerName]
+		if !ok {
+			continue
+		}
+
+		providerURL := strings.TrimSpace(provider.URL)
+		// 同一 URL 的 provider 只拉取一次，保留首次声明，避免重复外呼和重复节点。
+		if seenNames[providerName] || (providerURL != "" && seenURLs[providerURL]) {
+			continue
+		}
+		seenNames[providerName] = true
+		if providerURL != "" {
+			seenURLs[providerURL] = true
+		}
+
+		providers = append(providers, namedClashProxyProvider{Name: providerName, Provider: provider})
+	}
+
+	return providers
+}
+
+func orderedClashProviderNames(config *ClashConfig) []string {
+	providerNames := make([]string, 0, len(config.ProxyProviders))
+	seen := make(map[string]bool, len(config.ProxyProviders))
+	for _, providerName := range config.ProxyProviderOrder {
+		if _, ok := config.ProxyProviders[providerName]; ok && !seen[providerName] {
+			providerNames = append(providerNames, providerName)
+			seen[providerName] = true
+		}
+	}
+
+	remainingNames := make([]string, 0)
+	for providerName := range config.ProxyProviders {
+		if !seen[providerName] {
+			remainingNames = append(remainingNames, providerName)
+		}
+	}
+	sort.Strings(remainingNames)
+	providerNames = append(providerNames, remainingNames...)
+	return providerNames
+}
+
+func fetchClashProxyProvider(ctx context.Context, client *http.Client, providerName string, providerURL string, userAgent string) ([]protocol.Proxy, error) {
+	if _, err := validateClashProviderURL(providerURL); err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, providerURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+
+	providerClient := newClashProviderHTTPClient(client, userAgent)
+	resp, err := providerClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("HTTP 状态码 %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, providerResponseSizeLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > providerResponseSizeLimit {
+		return nil, fmt.Errorf("provider 响应超过大小限制 %d bytes", providerResponseSizeLimit)
+	}
+
+	proxies, err := parseClashProviderPayload(data)
+	if len(proxies) > 0 {
+		utils.Info("proxy-provider【%s】导入节点数量：%d", providerName, len(proxies))
+	}
+	return proxies, err
+}
+
+func validateClashProviderURL(providerURL string) (*url.URL, error) {
+	parsedProviderURL, err := url.Parse(providerURL)
+	if err != nil {
+		return nil, err
+	}
+	if parsedProviderURL.Host == "" {
+		return nil, fmt.Errorf("provider URL 缺少 host")
+	}
+	if parsedProviderURL.Scheme != "http" && parsedProviderURL.Scheme != "https" {
+		return nil, fmt.Errorf("provider URL scheme %q 不受支持", parsedProviderURL.Scheme)
+	}
+	return parsedProviderURL, nil
+}
+
+func newClashProviderHTTPClient(client *http.Client, userAgent string) *http.Client {
+	providerClient := *client
+	baseCheckRedirect := client.CheckRedirect
+	providerClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			return fmt.Errorf("provider URL scheme %q 不受支持", req.URL.Scheme)
+		}
+		if baseCheckRedirect != nil {
+			if err := baseCheckRedirect(req, via); err != nil {
+				return err
+			}
+		}
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
+		return nil
+	}
+	return &providerClient
+}
+
+func parseClashProviderPayload(data []byte) ([]protocol.Proxy, error) {
+	var config ClashConfig
+	errYaml := yaml.Unmarshal(data, &config)
+	if errYaml == nil && len(config.Proxies) > 0 {
+		return config.Proxies, nil
+	}
+
+	proxies, incomplete := parseSubscriptionLinkProxies(data)
+	if len(proxies) > 0 {
+		if incomplete {
+			return proxies, fmt.Errorf("部分节点链接无法解析")
+		}
+		return proxies, nil
+	}
+
+	if errYaml != nil {
+		return nil, fmt.Errorf("YAML 解析失败且链接 fallback 未找到节点: %w", errYaml)
+	}
+	return nil, fmt.Errorf("未找到节点")
+}
+
+func parseClashConfigData(ctx context.Context, client *http.Client, rootSubscriptionURL string, data []byte, userAgent string) (ClashConfig, error, error) {
+	var config ClashConfig
+	// 尝试解析 YAML
+	errYaml := yaml.Unmarshal(data, &config)
+	var providerErr error
+	// 兼容“顶层仅有少量信息/直连节点 + 主力节点位于 proxy-providers”的混合订阅，
+	// 只要声明了 proxy-providers 就一并展开合并。
+	if errYaml == nil && len(config.ProxyProviders) > 0 {
+		providerErr = expandClashProxyProviders(ctx, client, rootSubscriptionURL, &config, userAgent)
+	}
+
+	// 如果 YAML 解析失败或没有代理节点，尝试 Base64/明文链接解析，兼容 V2Ray 订阅。
+	if errYaml != nil || len(config.Proxies) == 0 {
+		proxies, incomplete := parseSubscriptionLinkProxies(data)
+		config.Proxies = append(config.Proxies, proxies...)
+		config.incompleteLinks = incomplete
+	}
+
+	return config, errYaml, providerErr
 }
 
 // isTLSError 检测是否为 TLS 证书相关错误
@@ -152,13 +499,8 @@ func LoadClashConfigFromURLWithReporter(ctx context.Context, id int, urlStr stri
 		ctx = context.Background()
 	}
 
-	// 创建 HTTP 客户端，配置 TLS
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: skipTLSVerify},
-		},
-	}
+	// 按需创建 HTTP 客户端，配置 TLS
+	var client *http.Client
 
 	if downloadWithProxy {
 		var proxyNodeLink string
@@ -183,37 +525,18 @@ func LoadClashConfigFromURLWithReporter(ctx context.Context, id int, urlStr stri
 				utils.Error("创建 mihomo 代理适配器失败: %v，将直接下载", err)
 			} else {
 				utils.Info("使用 mihomo 内核代理下载订阅")
-				// 创建自定义 Transport，使用 mihomo adapter 进行代理连接
-				client.Transport = &http.Transport{
-					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-						// 解析地址获取主机和端口
-						host, portStr, splitErr := net.SplitHostPort(addr)
-						if splitErr != nil {
-							return nil, fmt.Errorf("split host port error: %v", splitErr)
-						}
-
-						portUint, parseErr := strconv.ParseUint(portStr, 10, 16)
-						if parseErr != nil {
-							return nil, fmt.Errorf("invalid port: %v", parseErr)
-						}
-
-						// 创建 mihomo metadata
-						metadata := &constant.Metadata{
-							Host:    host,
-							DstPort: uint16(portUint),
-							Type:    constant.HTTP,
-						}
-
-						// 使用 mihomo adapter 建立连接
-						return proxyAdapter.DialContext(ctx, metadata)
-					},
-					TLSClientConfig: &tls.Config{InsecureSkipVerify: skipTLSVerify},
-				}
+				defer func() { _ = proxyAdapter.Close() }()
+				client = utils.NewHTTPClientWithAdapter(proxyAdapter, 30*time.Second, &tls.Config{InsecureSkipVerify: skipTLSVerify})
 			}
 		} else {
 			utils.Warn("未找到可用代理，将直接下载")
 		}
 	}
+	if client == nil {
+		client = utils.NewHTTPClientWithAdapter(nil, 30*time.Second, &tls.Config{InsecureSkipVerify: skipTLSVerify})
+	}
+
+	defer utils.CloseHTTPClient(client)
 
 	// 创建请求并设置 User-Agent
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
@@ -261,6 +584,9 @@ func LoadClashConfigFromURLWithReporter(ctx context.Context, id int, urlStr stri
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("订阅请求返回 HTTP %d", resp.StatusCode)
+	}
 
 	// 解析用量信息（仅当开启获取用量信息时）
 	var usageInfo *UsageInfo
@@ -306,82 +632,53 @@ func LoadClashConfigFromURLWithReporter(ctx context.Context, id int, urlStr stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var config ClashConfig
-	// 尝试解析 YAML
-	errYaml := yaml.Unmarshal(data, &config)
-
-	// 如果 YAML 解析失败或没有代理节点，尝试 Base64 解码 兼容base64订阅
-	if errYaml != nil || len(config.Proxies) == 0 {
-		// 尝试标准 Base64 解码
-		decodedBytes, errB64 := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
-		if errB64 != nil {
-			// 尝试 Raw Base64 (无填充) 解码
-			decodedBytes, errB64 = base64.RawStdEncoding.DecodeString(strings.TrimSpace(string(data)))
-		}
-
-		if errB64 == nil {
-			// Base64 解码成功，按行解析
-			lines := strings.Split(string(decodedBytes), "\n")
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				proxy, errP := protocol.LinkToProxy(protocol.Urls{Url: line}, protocol.OutputConfig{})
-				if errP == nil {
-					config.Proxies = append(config.Proxies, proxy)
-				}
-			}
-		}
-		// 兼容非base64的v2ray配置文件
-		if len(config.Proxies) == 0 {
-			// Base64 解码成功，按行解析
-			lines := strings.Split(string(data), "\n")
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				proxy, errP := protocol.LinkToProxy(protocol.Urls{Url: line}, protocol.OutputConfig{})
-				if errP == nil {
-					config.Proxies = append(config.Proxies, proxy)
-				}
-			}
-		}
-	}
+	config, errYaml, providerErr := parseClashConfigData(ctx, client, urlStr, data, userAgent)
+	config.incompleteLinks = config.incompleteLinks || providerErr != nil
 
 	if len(config.Proxies) == 0 {
-		utils.Error("URL %s，解析失败或未找到节点 (YAML error: %v)", urlStr, errYaml)
+		errorMessage := "解析失败或未找到节点"
+		parseErr := fmt.Errorf("解析失败 or 未找到节点")
+		if providerErr != nil {
+			errorMessage = providerErr.Error()
+			parseErr = providerErr
+		}
+		utils.Error("URL %s，解析失败或未找到节点 (YAML error: %v, provider error: %v)", urlStr, errYaml, providerErr)
 		// 发送解析失败通知
 		notifications.Publish("subscription.sync_failed", notifications.Payload{
 			Title:   "订阅更新失败",
-			Message: fmt.Sprintf("❌订阅【%s】解析失败或未找到节点", subName),
+			Message: fmt.Sprintf("❌订阅【%s】%s", subName, errorMessage),
 			Data: map[string]interface{}{
 				"id":     id,
 				"name":   subName,
 				"status": "error",
-				"error":  "解析失败或未找到节点",
+				"error":  errorMessage,
 			},
 		})
-		return nil, fmt.Errorf("解析失败 or 未找到节点")
+		return nil, parseErr
 	}
 
-	err = scheduleClashToNodeLinks(ctx, id, config.Proxies, subName, reporter, usageInfo)
+	err = scheduleClashToNodeLinks(ctx, id, config.Proxies, subName, reporter, usageInfo, config.incompleteLinks)
 	return usageInfo, err
 }
+
+// Serialize reconciliation so concurrent subscription updates rely on the latest
+// committed node identities, including for cross-airport deduplication.
+var airportNodeSyncMu sync.Mutex
 
 // scheduleClashToNodeLinks 将 Clash 代理配置转换为节点链接并保存到数据库
 // id: 订阅ID
 // proxys: 代理节点列表
 // subName: 订阅名称
 // usageInfo: 订阅用量信息 (可选)
-func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Proxy, subName string, reporter TaskReporter, usageInfo *UsageInfo) error {
+func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Proxy, subName string, reporter TaskReporter, usageInfo *UsageInfo, incomplete ...bool) error {
 	if reporter == nil {
 		reporter = &NoOpTaskReporter{}
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	airportNodeSyncMu.Lock()
+	defer airportNodeSyncMu.Unlock()
 
 	addSuccessCount := 0
 	updateCount := 0 // 名称/链接已更新的节点数量
@@ -440,8 +737,9 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 	}
 
 	// 预扫描：统计本次拉取中每个 ContentHash 对应的名称集合（trim 后）
-	// 用于识别同 hash 多名称的信息节点（如"到期时间"、"剩余流量"），这类节点应放行入库且需要按名称粒度清理
+	// 以及不含 ClashExtra 的基础连接哈希出现次数，用于在仅 ClashExtra 变化时执行原地更新而非删旧建新。
 	currentNamesByHash := make(map[string]map[string]bool)
+	currentBaseHashCounts := make(map[string]int, len(proxys))
 	for _, p := range proxys {
 		name := strings.TrimSpace(p.Name)
 		p.Server = utils.WrapIPv6Host(p.Server)
@@ -453,16 +751,29 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 			currentNamesByHash[ch] = make(map[string]bool)
 		}
 		currentNamesByHash[ch][name] = true
+
+		baseProxy := p
+		baseProxy.ClashExtra = yaml.Node{}
+		if baseHash := protocol.GenerateProxyContentHash(baseProxy); baseHash != "" {
+			currentBaseHashCounts[baseHash]++
+		}
 	}
 
 	// 统计数据库中本机场已有节点的 hash→名称集合
 	// 解决“历史上是信息节点，但本次拉取只剩一个名称”时无法识别的问题（否则会导致残留无法清理/误更新）。
+	existingNodeSyncName := func(node models.Node) string {
+		if name := strings.TrimSpace(node.LinkName); name != "" {
+			return name
+		}
+		return strings.TrimSpace(node.Name)
+	}
+
 	existingNamesByHash := make(map[string]map[string]bool)
 	for _, node := range existingNodes {
 		if node.ContentHash == "" {
 			continue
 		}
-		name := strings.TrimSpace(node.Name)
+		name := existingNodeSyncName(node)
 		if existingNamesByHash[node.ContentHash] == nil {
 			existingNamesByHash[node.ContentHash] = make(map[string]bool)
 		}
@@ -486,6 +797,9 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 	existingNodeByContentHash := make(map[string]models.Node)
 	// 对信息节点 hash，记录本机场已有的所有名称（用于重新拉取时精确匹配）
 	existingInfoNodeNames := make(map[string]map[string]models.Node)
+	// 记录本机场现有非信息节点的不含 ClashExtra 基础哈希（仅当本机场内唯一时可用于原地更新）
+	existingNodeByBaseHash := make(map[string]models.Node)
+	existingBaseHashAmbiguous := make(map[string]bool)
 	for _, node := range existingNodes {
 		if node.ContentHash != "" {
 			existingNodeByContentHash[node.ContentHash] = node
@@ -494,7 +808,16 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 				if existingInfoNodeNames[node.ContentHash] == nil {
 					existingInfoNodeNames[node.ContentHash] = make(map[string]models.Node)
 				}
-				existingInfoNodeNames[node.ContentHash][strings.TrimSpace(node.Name)] = node
+				existingInfoNodeNames[node.ContentHash][existingNodeSyncName(node)] = node
+			} else if baseProxy, err := protocol.LinkToProxy(protocol.Urls{Url: node.Link}, protocol.OutputConfig{}); err == nil {
+				if baseHash := protocol.GenerateProxyContentHash(baseProxy); baseHash != "" {
+					if _, exists := existingNodeByBaseHash[baseHash]; exists {
+						existingBaseHashAmbiguous[baseHash] = true
+						delete(existingNodeByBaseHash, baseHash)
+					} else if !existingBaseHashAmbiguous[baseHash] {
+						existingNodeByBaseHash[baseHash] = node
+					}
+				}
 			}
 		}
 	}
@@ -517,12 +840,16 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 
 	// 记录本次获取到的节点 ContentHash（用于判断需要删除的节点）
 	currentHashes := make(map[string]bool)
+	// 记录已通过原地更新复用 ID 的旧节点（例如仅 ClashExtra 变更），禁止进入删除列表
+	preservedNodeIDs := make(map[int]bool)
 
 	// 批量收集：新增节点列表（稍后批量写入）
 	nodesToAdd := make([]models.Node, 0)
 
 	// 批量收集：需要更新名称/链接的节点列表
 	nodesToUpdate := make([]models.NodeInfoUpdate, 0)
+
+	hasIncompleteData := len(incomplete) > 0 && incomplete[0]
 
 	// 2. 遍历新获取的节点，插入或更新
 	for proxyIndex, proxy := range proxys {
@@ -540,6 +867,7 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 		contentHash := protocol.GenerateProxyContentHash(proxy)
 		if contentHash == "" {
 			utils.Warn("节点【%s】生成内容哈希失败，跳过", proxy.Name)
+			hasIncompleteData = true
 			continue
 		}
 
@@ -547,10 +875,18 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 		link := GenerateProxyLink(proxy)
 		if link == "" {
 			utils.Warn("节点【%s】生成链接失败，跳过", proxy.Name)
+			hasIncompleteData = true
+			continue
+		}
+		clashExtra, extraErr := protocol.EncodeClashExtra(proxy)
+		if extraErr != nil {
+			utils.Warn("节点【%s】未知 Clash 属性序列化失败，跳过: %v", proxy.Name, extraErr)
+			hasIncompleteData = true
 			continue
 		}
 
 		Node.Link = link
+		Node.ClashExtra = clashExtra
 		Node.Name = proxy.Name
 		Node.LinkName = proxy.Name
 		Node.LinkAddress = proxy.Server + ":" + strconv.Itoa(int(proxy.Port))
@@ -580,12 +916,13 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 					// 信息节点：用名称精确匹配（同 hash 对应多个已有节点）
 					if existingByName, nameExists := existingInfoNodeNames[contentHash][proxy.Name]; nameExists {
 						// 该名称的信息节点已存在，检查链接或顺序是否变化
-						if existingByName.Link != link || existingByName.SourceSort != Node.SourceSort {
+						if existingByName.Link != link || existingByName.ClashExtra != Node.ClashExtra || existingByName.SourceSort != Node.SourceSort {
 							nodesToUpdate = append(nodesToUpdate, models.NodeInfoUpdate{
 								ID:         existingByName.ID,
 								Name:       proxy.Name,
 								LinkName:   proxy.Name,
 								Link:       link,
+								ClashExtra: Node.ClashExtra,
 								SourceSort: Node.SourceSort,
 							})
 							updateCount++
@@ -605,12 +942,13 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 				} else {
 					// 普通节点：用 hash 匹配，检查名称或链接是否变化
 					existingNode := existingNodeByContentHash[contentHash]
-					if existingNode.Name != proxy.Name || existingNode.Link != link || existingNode.SourceSort != Node.SourceSort {
+					if existingNode.Name != proxy.Name || existingNode.Link != link || existingNode.ClashExtra != Node.ClashExtra || existingNode.SourceSort != Node.SourceSort {
 						nodesToUpdate = append(nodesToUpdate, models.NodeInfoUpdate{
 							ID:         existingNode.ID,
 							Name:       proxy.Name,
 							LinkName:   proxy.Name,
 							Link:       link,
+							ClashExtra: Node.ClashExtra,
 							SourceSort: Node.SourceSort,
 						})
 						updateCount++
@@ -664,12 +1002,39 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 				}
 			}
 		} else {
-			// 节点不存在，收集到待添加列表
-			nodesToAdd = append(nodesToAdd, Node)
-			addSuccessCount++
-			nodeStatus = "added"
-			// 将新节点的 hash 加入全库集合，避免本次拉取内的重复
-			allNodeHashes[contentHash] = true
+			// 若仅未建模的 ClashExtra 变更导致 ContentHash 不同，但基础连接参数在本机场和本次拉取中均唯一匹配，
+			// 则原地更新旧节点（保留节点 ID、订阅关联与历史测速记录），而非删旧建新。
+			matchedInPlace := false
+			baseProxy := proxy
+			baseProxy.ClashExtra = yaml.Node{}
+			if baseHash := protocol.GenerateProxyContentHash(baseProxy); baseHash != "" && currentBaseHashCounts[baseHash] == 1 {
+				if existingNode, ok := existingNodeByBaseHash[baseHash]; ok && !preservedNodeIDs[existingNode.ID] && len(currentNamesByHash[existingNode.ContentHash]) == 0 {
+					nodesToUpdate = append(nodesToUpdate, models.NodeInfoUpdate{
+						ID:          existingNode.ID,
+						Name:        proxy.Name,
+						LinkName:    proxy.Name,
+						Link:        link,
+						ClashExtra:  Node.ClashExtra,
+						ContentHash: contentHash,
+						SourceSort:  Node.SourceSort,
+					})
+					preservedNodeIDs[existingNode.ID] = true
+					skipCount++
+					updateCount++
+					nodeStatus = "updated"
+					allNodeHashes[contentHash] = true
+					matchedInPlace = true
+					utils.Info("✏️ 节点【%s】扩展属性已变更，执行原地更新以保留关联 ID=%d", proxy.Name, existingNode.ID)
+				}
+			}
+			if !matchedInPlace {
+				// 节点不存在，收集到待添加列表
+				nodesToAdd = append(nodesToAdd, Node)
+				addSuccessCount++
+				nodeStatus = "added"
+				// 将新节点的 hash 加入全库集合，避免本次拉取内的重复
+				allNodeHashes[contentHash] = true
+			}
 		}
 
 		// 更新进度（通过 reporter 报告）
@@ -682,65 +1047,63 @@ func scheduleClashToNodeLinks(ctx context.Context, id int, proxys []protocol.Pro
 	}
 
 	// 3. 收集需要删除的节点ID（本次订阅没有获取到但数据库中存在的节点）
+	if hasIncompleteData && addSuccessCount+skipCount == 0 {
+		err := fmt.Errorf("订阅获取或转换不完整，未找到可导入的节点")
+		utils.Warn("⚠️订阅【%s】%v", subName, err)
+		reporter.ReportFail(err.Error())
+		return err
+	}
 	nodeIDsToDelete := make([]int, 0)
-	for nodeID, node := range existingNodeByID {
-		// 使用 ContentHash 判断节点是否在本次拉取中
-		if !currentHashes[node.ContentHash] {
-			nodeIDsToDelete = append(nodeIDsToDelete, nodeID)
-			continue
-		}
-
-		// 信息节点：hash 仍在，但需要按名称精细判断，避免名称变化/部分移除导致垃圾节点残留（数据膨胀）
-		if infoNodeHashes[node.ContentHash] {
-			currentNames := currentNamesByHash[node.ContentHash]
-			if len(currentNames) == 0 || !currentNames[strings.TrimSpace(node.Name)] {
+	if hasIncompleteData {
+		utils.Warn("⚠️订阅【%s】本次解析不完整，保留未匹配的旧节点，暂不执行删除", subName)
+	} else {
+		for nodeID, node := range existingNodeByID {
+			if preservedNodeIDs[nodeID] {
+				continue
+			}
+			// 使用 ContentHash 判断节点是否在本次拉取中
+			if !currentHashes[node.ContentHash] {
 				nodeIDsToDelete = append(nodeIDsToDelete, nodeID)
+				continue
+			}
+
+			// 信息节点：hash 仍在，但需要按名称精细判断，避免名称变化/部分移除导致垃圾节点残留（数据膨胀）
+			if infoNodeHashes[node.ContentHash] {
+				currentNames := currentNamesByHash[node.ContentHash]
+				if len(currentNames) == 0 || !currentNames[existingNodeSyncName(node)] {
+					nodeIDsToDelete = append(nodeIDsToDelete, nodeID)
+				}
 			}
 		}
 	}
 
-	// 4. 批量写入数据库（一次性操作，减少数据库I/O）
+	// 4. 在单个事务中写入数据库（一次性操作，失败则整体回滚保留旧数据）
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// 批量添加新节点
-	if len(nodesToAdd) > 0 {
-		if err := models.BatchAddNodes(nodesToAdd); err != nil {
-			utils.Error("❌批量添加节点失败：%v", err)
-			// 重置计数，因为添加失败
-			addSuccessCount = 0
-		} else {
-			utils.Info("✅批量添加 %d 个节点成功", len(nodesToAdd))
+	if len(nodesToAdd) > 0 || len(nodesToUpdate) > 0 || len(nodeIDsToDelete) > 0 {
+		if err := models.ApplyNodeSync(ctx, models.NodeSyncChanges{
+			Add:    nodesToAdd,
+			Update: nodesToUpdate,
+			Delete: nodeIDsToDelete,
+		}); err != nil {
+			utils.Error("❌订阅【%s】节点同步写入失败，已回滚：%v", subName, err)
+			return err
 		}
 	}
 
-	// 批量更新名称/链接已变更的节点
 	actualUpdateCount := 0
-	if err := ctx.Err(); err != nil {
-		return err
+	if len(nodesToAdd) > 0 {
+		utils.Info("✅批量添加 %d 个节点成功", len(nodesToAdd))
 	}
 	if len(nodesToUpdate) > 0 {
-		if cnt, err := models.BatchUpdateNodeInfo(nodesToUpdate); err != nil {
-			utils.Error("❌批量更新节点信息失败：%v", err)
-		} else {
-			actualUpdateCount = cnt
-			utils.Info("✏️批量更新 %d 个节点的名称/链接", actualUpdateCount)
-		}
+		actualUpdateCount = len(nodesToUpdate)
+		utils.Info("✏️批量更新 %d 个节点的名称/链接", actualUpdateCount)
 	}
-
-	// 批量删除失效节点
-	deleteCount := 0
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(nodeIDsToDelete) > 0 {
-		if err := models.BatchDel(nodeIDsToDelete); err != nil {
-			utils.Error("❌批量删除节点失败：%v", err)
-		} else {
-			deleteCount = len(nodeIDsToDelete)
-			utils.Info("🗑️批量删除 %d 个失效节点", deleteCount)
-		}
+	deleteCount := len(nodeIDsToDelete)
+	if deleteCount > 0 {
+		utils.Info("🗑️批量删除 %d 个失效节点", deleteCount)
 	}
 
 	utils.Info("✅订阅【%s】节点同步完成，总节点【%d】个，成功处理【%d】个，新增节点【%d】个，更新节点【%d】个，已存在节点【%d】个，删除失效【%d】个", subName, len(proxys), addSuccessCount+skipCount, addSuccessCount, actualUpdateCount, skipCount, deleteCount)
@@ -829,8 +1192,8 @@ func applyAirportNodeFilter(airport *models.Airport, proxys []protocol.Proxy) []
 		return proxys
 	}
 
-	hasNameWhitelist := utils.HasActiveNodeNameFilter(airport.NodeNameWhitelist)
-	hasNameBlacklist := utils.HasActiveNodeNameFilter(airport.NodeNameBlacklist)
+	nameWhitelist, hasNameWhitelist := utils.CompileNodeNameFilter(airport.NodeNameWhitelist)
+	nameBlacklist, hasNameBlacklist := utils.CompileNodeNameFilter(airport.NodeNameBlacklist)
 	hasProtocolWhitelist := airport.ProtocolWhitelist != ""
 	hasProtocolBlacklist := airport.ProtocolBlacklist != ""
 
@@ -868,12 +1231,12 @@ func applyAirportNodeFilter(airport *models.Airport, proxys []protocol.Proxy) []
 		nodeProto := strings.ToLower(proxy.Type)
 
 		// 1. 名称黑名单检查（优先级最高）
-		if hasNameBlacklist && utils.MatchesNodeNameFilter(airport.NodeNameBlacklist, nodeName) {
+		if hasNameBlacklist && utils.MatchesNodeNameFilter(nameBlacklist, nodeName) {
 			continue
 		}
 
 		// 2. 名称白名单检查
-		if hasNameWhitelist && !utils.MatchesNodeNameFilter(airport.NodeNameWhitelist, nodeName) {
+		if hasNameWhitelist && !utils.MatchesNodeNameFilter(nameWhitelist, nodeName) {
 			continue
 		}
 

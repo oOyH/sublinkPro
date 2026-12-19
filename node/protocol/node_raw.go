@@ -76,6 +76,14 @@ func extractFieldValuesRecursive(v reflect.Value, prefix string, fields map[stri
 		kind := fieldValue.Kind()
 
 		switch kind {
+		case reflect.Pointer:
+			if fieldValue.Type().Elem().Kind() == reflect.Bool {
+				// 与 FieldMeta 的 string 类型保持一致，便于前端下拉框展示和回传。
+				fields[fieldName] = ""
+				if !fieldValue.IsNil() {
+					fields[fieldName] = strconv.FormatBool(fieldValue.Elem().Bool())
+				}
+			}
 		case reflect.String:
 			fields[fieldName] = fieldValue.String()
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -174,6 +182,20 @@ func setFieldValue(v reflect.Value, fieldPath string, value interface{}) error {
 
 // setValueByKind 根据字段类型设置值
 func setValueByKind(field reflect.Value, value interface{}) error {
+	if field.Kind() == reflect.Pointer && field.Type().Elem().Kind() == reflect.Bool {
+		if value == nil || value == "" {
+			field.Set(reflect.Zero(field.Type()))
+			return nil
+		}
+		parsed, err := strconv.ParseBool(fmt.Sprint(value))
+		if err != nil {
+			return fmt.Errorf("invalid optional boolean: %v", value)
+		}
+		ptr := reflect.New(field.Type().Elem())
+		ptr.Elem().SetBool(parsed)
+		field.Set(ptr)
+		return nil
+	}
 	if value == nil {
 		return nil
 	}

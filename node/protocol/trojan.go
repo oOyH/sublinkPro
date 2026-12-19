@@ -25,9 +25,12 @@ func init() {
 		FieldMeta{Name: "Query.Peer", Label: "Peer", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "Query.Alpn", Label: "ALPN", Type: "string", Group: "tls", Advanced: true, Multiline: true},
 		FieldMeta{Name: "Query.Fp", Label: "指纹", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.Fingerprint", Label: "证书指纹", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "Query.AllowInsecure", Label: "跳过证书校验", Type: "int", Group: "tls", Advanced: true, Options: []string{"0", "1"}},
 		FieldMeta{Name: "Query.Pbk", Label: "Public Key", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "Query.Sid", Label: "Short ID", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.SpiderX", Label: "SpiderX", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.Mldsa65Verify", Label: "ML-DSA-65 Verify", Type: "string", Group: "tls", Advanced: true, Multiline: true},
 	)
 	MustRegisterProtocol(newProxySurgeProtocolSpec(base, buildTrojanProxy, func(proxy Proxy) bool {
 		return proxyTypeMatches(proxy, "trojan")
@@ -48,14 +51,17 @@ type TrojanQuery struct {
 	Path          string   `json:"path,omitempty"`
 	Security      string   `json:"security,omitempty"`
 	Fp            string   `json:"fp,omitempty"`
+	Fingerprint   string   `json:"fingerprint,omitempty"`
 	AllowInsecure int      `json:"allowInsecure,omitempty"`
 	Alpn          []string `json:"alpn,omitempty"`
 	Sni           string   `json:"sni,omitempty"`
 	Host          string   `json:"host,omitempty"`
 	Flow          string   `json:"flow,omitempty"`
 	// Reality 参数
-	Pbk string `json:"pbk,omitempty"` // Reality public-key
-	Sid string `json:"sid,omitempty"` // Reality short-id
+	Pbk           string `json:"pbk,omitempty"` // Reality public-key
+	Sid           string `json:"sid,omitempty"` // Reality short-id
+	SpiderX       string `json:"spiderX,omitempty"`
+	Mldsa65Verify string `json:"mldsa65Verify,omitempty"`
 }
 
 // EncodeTrojanURL 将 Trojan 结构编码为 trojan:// 链接。
@@ -67,7 +73,7 @@ func EncodeTrojanURL(t Trojan) string {
 	u := url.URL{
 		Scheme: "trojan",
 		User:   url.User(t.Password),
-		Host:   fmt.Sprintf("%s:%s", t.Hostname, utils.GetPortString(t.Port)),
+		Host:   formatURLHostPort(t.Hostname, utils.GetPortString(t.Port)),
 	}
 	q := u.Query()
 	q.Set("peer", t.Query.Peer)
@@ -77,6 +83,7 @@ func EncodeTrojanURL(t Trojan) string {
 	q.Set("path", t.Query.Path)
 	q.Set("security", t.Query.Security)
 	q.Set("fp", t.Query.Fp)
+	q.Set("pcs", t.Query.Fingerprint)
 	// alpn 参数支持
 	if len(t.Query.Alpn) > 0 {
 		q.Set("alpn", strings.Join(t.Query.Alpn, ","))
@@ -86,6 +93,8 @@ func EncodeTrojanURL(t Trojan) string {
 	// Reality 参数支持
 	q.Set("pbk", t.Query.Pbk)
 	q.Set("sid", t.Query.Sid)
+	q.Set("spx", t.Query.SpiderX)
+	q.Set("pqv", t.Query.Mldsa65Verify)
 	// 检查query是否有空值，有的话删除
 	for k, v := range q {
 		if v[0] == "" {
@@ -132,6 +141,7 @@ func DecodeTrojanURL(s string) (Trojan, error) {
 	path := u.Query().Get("path")
 	security := u.Query().Get("security")
 	fp := u.Query().Get("fp")
+	fingerprint := sanitizeCertificateFingerprint(u.Query().Get("pcs"))
 	alpns := u.Query().Get("alpn")
 	alpn := strings.Split(alpns, ",")
 	if alpns == "" {
@@ -139,6 +149,10 @@ func DecodeTrojanURL(s string) (Trojan, error) {
 	}
 	host := u.Query().Get("host")
 	flow := u.Query().Get("flow")
+	pbk := u.Query().Get("pbk")
+	sid := u.Query().Get("sid")
+	spiderX := u.Query().Get("spx")
+	mldsa65Verify := u.Query().Get("pqv")
 	name := u.Fragment
 	// 如果没有设置name,则使用hostname:port
 	if name == "" {
@@ -156,6 +170,7 @@ func DecodeTrojanURL(s string) (Trojan, error) {
 		fmt.Println("path:", path)
 		fmt.Println("security:", security)
 		fmt.Println("fp:", fp)
+		fmt.Println("fingerprint:", fingerprint)
 		fmt.Println("alpn:", alpn)
 		fmt.Println("host:", host)
 		fmt.Println("flow:", flow)
@@ -176,11 +191,16 @@ func DecodeTrojanURL(s string) (Trojan, error) {
 			Path:          path,
 			Security:      security,
 			Fp:            fp,
+			Fingerprint:   fingerprint,
 			AllowInsecure: insecureVal,
 			Alpn:          alpn,
 			Sni:           sni,
 			Host:          host,
 			Flow:          flow,
+			Pbk:           pbk,
+			Sid:           sid,
+			SpiderX:       spiderX,
+			Mldsa65Verify: mldsa65Verify,
 		},
 		Name: name,
 		Type: "trojan",
@@ -197,12 +217,13 @@ func ConvertProxyToTrojan(proxy Proxy) Trojan {
 		Name:     proxy.Name,
 		Type:     "trojan",
 		Query: TrojanQuery{
-			Sni:  proxy.Sni,
-			Type: proxy.Network,
-			Fp:   proxy.Client_fingerprint,
-			Flow: proxy.Flow,
-			Alpn: proxy.Alpn,
-			Peer: proxy.Peer,
+			Sni:         proxy.Sni,
+			Type:        proxy.Network,
+			Fp:          proxy.Client_fingerprint,
+			Fingerprint: sanitizeCertificateFingerprint(proxy.Fingerprint),
+			Flow:        proxy.Flow,
+			Alpn:        proxy.Alpn,
+			Peer:        proxy.Peer,
 		},
 	}
 
@@ -225,11 +246,18 @@ func ConvertProxyToTrojan(proxy Proxy) Trojan {
 
 	// 处理 Reality 参数
 	if len(proxy.Reality_opts) > 0 {
+		trojan.Query.Security = "reality"
 		if pbk, ok := proxy.Reality_opts["public-key"].(string); ok {
 			trojan.Query.Pbk = pbk
 		}
 		if sid, ok := proxy.Reality_opts["short-id"].(string); ok {
 			trojan.Query.Sid = sid
+		}
+		if spiderX, ok := proxy.Reality_opts["spider-x"].(string); ok {
+			trojan.Query.SpiderX = spiderX
+		}
+		if verify, ok := proxy.Reality_opts["mldsa65-verify"].(string); ok {
+			trojan.Query.Mldsa65Verify = verify
 		}
 	}
 
@@ -247,8 +275,18 @@ func buildTrojanProxy(link Urls, config OutputConfig) (Proxy, error) {
 	}
 	wsOpts := map[string]interface{}{"path": trojan.Query.Path, "headers": map[string]interface{}{"Host": trojan.Query.Host}}
 	DeleteOpts(wsOpts)
+	var realityOpts map[string]interface{}
+	if trojan.Query.Security == "reality" {
+		realityOpts = map[string]interface{}{
+			"public-key":     trojan.Query.Pbk,
+			"short-id":       trojan.Query.Sid,
+			"spider-x":       trojan.Query.SpiderX,
+			"mldsa65-verify": trojan.Query.Mldsa65Verify,
+		}
+		DeleteOpts(realityOpts)
+	}
 	skipCert := config.Cert || trojan.Query.AllowInsecure == 1
-	return Proxy{Name: trojan.Name, Type: "trojan", Server: trojan.Hostname, Port: FlexPort(utils.GetPortInt(trojan.Port)), Password: trojan.Password, Client_fingerprint: trojan.Query.Fp, Sni: trojan.Query.Sni, Network: trojan.Query.Type, Flow: trojan.Query.Flow, Alpn: trojan.Query.Alpn, Ws_opts: wsOpts, Udp: config.Udp, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}, nil
+	return Proxy{Name: trojan.Name, Type: "trojan", Server: trojan.Hostname, Port: FlexPort(utils.GetPortInt(trojan.Port)), Password: trojan.Password, Client_fingerprint: trojan.Query.Fp, Fingerprint: trojan.Query.Fingerprint, Sni: trojan.Query.Sni, Network: trojan.Query.Type, Flow: trojan.Query.Flow, Alpn: trojan.Query.Alpn, Ws_opts: wsOpts, Reality_opts: realityOpts, Udp: config.Udp, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}, nil
 }
 
 // buildTrojanSurgeLine 将 Trojan 链接转换为 Surge 节点行。
@@ -257,6 +295,9 @@ func buildTrojanSurgeLine(link string, config OutputConfig) (string, string, err
 	trojan, err := DecodeTrojanURL(link)
 	if err != nil {
 		return "", "", err
+	}
+	if strings.EqualFold(trojan.Query.Security, "reality") {
+		return "", "", fmt.Errorf("surge trojan: REALITY is unsupported")
 	}
 	server := replaceSurgeHost(trojan.Hostname, config)
 	skipCert := config.Cert || trojan.Query.AllowInsecure == 1

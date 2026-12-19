@@ -268,34 +268,56 @@ type NodeNameFilterRule struct {
 	MatchMode string `json:"matchMode"` // 匹配模式: "text" 或 "regex"
 	Pattern   string `json:"pattern"`   // 匹配模式字符串
 	Enabled   bool   `json:"enabled"`   // 是否启用
+	compiled  *regexp.Regexp
 }
 
-// MatchesNodeNameFilter 检查节点名称是否匹配任意过滤规则
+// CompileNodeNameFilter 每批节点只解析一次名称过滤规则
 // rulesJSON: JSON格式的过滤规则数组
-// nodeName: 节点名称
-// 返回 true 如果匹配任意一条启用的规则
-func MatchesNodeNameFilter(rulesJSON string, nodeName string) bool {
-	if rulesJSON == "" || nodeName == "" {
-		return false
+// 返回编译后的规则和是否启用过滤
+func CompileNodeNameFilter(rulesJSON string) ([]NodeNameFilterRule, bool) {
+	if rulesJSON == "" || rulesJSON == "[]" {
+		return nil, false
 	}
 
 	var rules []NodeNameFilterRule
 	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
-		return false
+		return nil, false
 	}
 
+	active := false
+	valid := rules[:0]
 	for _, rule := range rules {
 		if !rule.Enabled || rule.Pattern == "" {
 			continue
 		}
 
+		// 即使正则无效，白名单也仍然生效，不能放行全部节点。
+		active = true
 		if rule.MatchMode == "regex" {
-			// 正则表达式匹配
 			re, err := regexp.Compile(rule.Pattern)
 			if err != nil {
 				continue // 跳过无效的正则表达式
 			}
-			if re.MatchString(nodeName) {
+			rule.compiled = re
+		}
+		valid = append(valid, rule)
+	}
+
+	return valid, active
+}
+
+// MatchesNodeNameFilter 检查节点名称是否匹配任意过滤规则
+// rules: CompileNodeNameFilter 返回的规则
+// nodeName: 节点名称
+// 返回 true 如果匹配任意一条启用的规则
+func MatchesNodeNameFilter(rules []NodeNameFilterRule, nodeName string) bool {
+	if nodeName == "" {
+		return false
+	}
+
+	for _, rule := range rules {
+		if rule.compiled != nil {
+			if rule.compiled.MatchString(nodeName) {
 				return true
 			}
 		} else {
@@ -309,26 +331,26 @@ func MatchesNodeNameFilter(rulesJSON string, nodeName string) bool {
 	return false
 }
 
-// HasActiveNodeNameFilter 检查规则JSON是否包含至少一条有效的启用规则
-// rulesJSON: JSON格式的过滤规则数组
-// 返回 true 如果存在至少一条启用且有pattern的规则
-func HasActiveNodeNameFilter(rulesJSON string) bool {
-	if rulesJSON == "" || rulesJSON == "[]" {
-		return false
+// UniqueClientProxyName 为客户端导出的代理名称做最终去重。
+// Clash 和 Surge 都使用代理名称做组引用，重名会导致后续引用落到错误节点。
+func UniqueClientProxyName(baseName string, usedNames map[string]int) string {
+	baseName = strings.TrimSpace(baseName)
+	if baseName == "" {
+		baseName = "未命名节点"
+	}
+	if usedNames[baseName] == 0 {
+		usedNames[baseName] = 1
+		return baseName
 	}
 
-	var rules []NodeNameFilterRule
-	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
-		return false
-	}
-
-	for _, rule := range rules {
-		if rule.Enabled && rule.Pattern != "" {
-			return true
+	for suffix := usedNames[baseName] + 1; ; suffix++ {
+		candidate := fmt.Sprintf("%s-%d", baseName, suffix)
+		if usedNames[candidate] == 0 {
+			usedNames[baseName] = suffix
+			usedNames[candidate] = 1
+			return candidate
 		}
 	}
-
-	return false
 }
 
 // ISOToFlag 将国家ISO代码转换为国旗emoji

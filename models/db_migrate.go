@@ -873,11 +873,12 @@ DIRECT = direct
 	if err := database.RunCustomMigration("0021_recalculate_node_content_hash", func() error {
 		// 获取所有节点
 		var nodes []struct {
-			ID   int
-			Link string
+			ID         int
+			Link       string
+			ClashExtra string
 		}
 		if err := db.Model(&Node{}).
-			Select("id", "link").
+			Select("id", "link", "clash_extra").
 			Find(&nodes).Error; err != nil {
 			return fmt.Errorf("查询节点失败: %w", err)
 		}
@@ -893,8 +894,8 @@ DIRECT = direct
 		errorCount := 0
 
 		for _, node := range nodes {
-			// 解析链接获取 Proxy
-			proxy, err := protocol.LinkToProxy(protocol.Urls{Url: node.Link}, protocol.OutputConfig{})
+			// 解析链接获取 Proxy（同时保留已存储的未建模 Clash 属性参与哈希）
+			proxy, err := protocol.LinkToProxy(protocol.Urls{Url: node.Link, ClashExtra: node.ClashExtra}, protocol.OutputConfig{})
 			if err != nil {
 				errorCount++
 				continue

@@ -100,38 +100,59 @@ func UpdateNodeRawInfo(c *gin.Context) {
 	// 获取节点名称（不同协议名称字段不同）
 	newLinkName := protocol.ExtractNodeNameFromFields(newInfo.Protocol, newInfo.Fields)
 
-	// 更新数据库
-	updates := map[string]interface{}{
-		"link": newLink,
+	originalLink := node.Link
+	if shouldResetClashExtra(originalLink, newLink) {
+		// 仅当实际连接参数发生变化时丢弃旧的未建模 Clash 属性，避免仅改名称时误清空。
+		node.ClashExtra = ""
 	}
+	node.Link = newLink
 	if newLinkName != "" {
-		updates["link_name"] = newLinkName
-		// 如果原始名称和显示名称一致，同步更新显示名称
 		if node.LinkName == node.Name {
-			updates["name"] = newLinkName
+			node.Name = newLinkName
 		}
+		node.LinkName = newLinkName
 	}
+	if identity, identityErr := protocol.ExtractLinkIdentity(newLink); identityErr == nil {
+		node.LinkAddress = identity.Address
+		node.LinkHost = identity.Host
+		node.LinkPort = identity.Port
+	}
+	node.Protocol = protocol.GetProtocolFromLink(newLink)
+	proxy, proxyErr := protocol.LinkToProxy(protocol.Urls{Url: newLink, ClashExtra: node.ClashExtra}, protocol.OutputConfig{})
+	if proxyErr != nil {
+		utils.FailWithMsg(c, "生成节点配置失败: "+proxyErr.Error())
+		return
+	}
+	node.ContentHash = protocol.GenerateProxyContentHash(proxy)
 
-	err = database.DB.Model(&models.Node{}).Where("id = ?", req.NodeID).Updates(updates).Error
-	if err != nil {
+	if err := node.Update(); err != nil {
 		utils.FailWithMsg(c, "更新数据库失败")
 		return
 	}
 
-	// 更新缓存
-	node.Link = newLink
-	if newLinkName != "" {
-		node.LinkName = newLinkName
-		if _, ok := updates["name"]; ok {
-			node.Name = newLinkName
-		}
-	}
-	models.UpdateNodeCache(req.NodeID, node)
-
 	utils.OkWithData(c, gin.H{
-		"link":     newLink,
+		"link":     node.Link,
 		"linkName": newLinkName,
 	})
+}
+
+// shouldResetClashExtra 判断新旧链接的实际连接配置是否发生变化。
+// 忽略节点名称（fragment / ps / remarks）与编码表示差异，避免仅重命名节点就误清空保留的 ClashExtra。
+func shouldResetClashExtra(oldLink, newLink string) bool {
+	if oldLink == newLink {
+		return false
+	}
+	oldProxy, oldErr := protocol.LinkToProxy(protocol.Urls{Url: oldLink}, protocol.OutputConfig{})
+	newProxy, newErr := protocol.LinkToProxy(protocol.Urls{Url: newLink}, protocol.OutputConfig{})
+	if oldErr != nil || newErr != nil {
+		return true
+	}
+	oldHash := protocol.GenerateProxyContentHash(oldProxy)
+	newHash := protocol.GenerateProxyContentHash(newProxy)
+	if oldHash == "" || newHash == "" {
+		return true
+	}
+	return oldHash != newHash
 }
 
 // GetNodeRawInfo 获取节点原始信息

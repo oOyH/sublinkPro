@@ -26,6 +26,7 @@ func init() {
 		FieldMeta{Name: "Peer", Label: "Peer", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "ALPN", Label: "ALPN", Type: "string", Group: "tls", Advanced: true, Multiline: true},
 		FieldMeta{Name: "ClientFingerprint", Label: "指纹", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Fingerprint", Label: "证书指纹", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "Insecure", Label: "跳过证书校验", Type: "int", Group: "tls", Advanced: true, Options: []string{"0", "1"}},
 	)
 	MustRegisterProtocol(newProxySurgeProtocolSpec(base, buildHY2Proxy, func(proxy Proxy) bool {
@@ -38,6 +39,7 @@ type HY2 struct {
 	Host              string
 	Port              interface{}
 	MPort             string
+	HopInterval       int
 	Insecure          int
 	Peer              string
 	Auth              string
@@ -49,6 +51,7 @@ type HY2 struct {
 	Obfs              string
 	ObfsPassword      string
 	ClientFingerprint string // 客户端指纹
+	Fingerprint       string // 服务端证书 SHA-256 指纹
 }
 
 // EncodeHY2URL 将 Hysteria2 结构编码为 hy2:// 链接。
@@ -61,7 +64,7 @@ func EncodeHY2URL(hy2 HY2) string {
 	u := url.URL{
 		Scheme:   "hy2",
 		User:     url.User(hy2.Password),
-		Host:     fmt.Sprintf("%s:%s", hy2.Host, utils.GetPortString(hy2.Port)),
+		Host:     formatURLHostPort(hy2.Host, utils.GetPortString(hy2.Port)),
 		Fragment: hy2.Name,
 	}
 	q := u.Query()
@@ -69,6 +72,9 @@ func EncodeHY2URL(hy2 HY2) string {
 	q.Set("peer", hy2.Peer)
 	q.Set("auth", hy2.Auth)
 	q.Set("mport", hy2.MPort)
+	if hy2.HopInterval > 0 {
+		q.Set("hop-interval", strconv.Itoa(hy2.HopInterval))
+	}
 	q.Set("upmbps", strconv.Itoa(hy2.UpMbps))
 	q.Set("downmbps", strconv.Itoa(hy2.DownMbps))
 	q.Set("sni", hy2.Sni)
@@ -76,6 +82,7 @@ func EncodeHY2URL(hy2 HY2) string {
 	q.Set("obfs-password", hy2.ObfsPassword)
 	// 客户端指纹参数
 	q.Set("fp", hy2.ClientFingerprint)
+	q.Set("pinSHA256", hy2.Fingerprint)
 	// alpn 参数支持
 	if len(hy2.ALPN) > 0 {
 		q.Set("alpn", strings.Join(hy2.ALPN, ","))
@@ -101,6 +108,9 @@ func DecodeHY2URL(s string) (HY2, error) {
 		return HY2{}, fmt.Errorf("非hy2协议: %s", s)
 	}
 	password := u.User.Username()
+	if userPassword, hasPassword := u.User.Password(); hasPassword {
+		password += ":" + userPassword
+	}
 	server := u.Hostname()
 	rawPort := u.Port()
 	if rawPort == "" {
@@ -116,6 +126,10 @@ func DecodeHY2URL(s string) (HY2, error) {
 	downMbps, _ := strconv.Atoi(u.Query().Get("downmbps"))
 	alpns := u.Query().Get("alpn")
 	mport := u.Query().Get("mport")
+	hopInterval, _ := strconv.Atoi(u.Query().Get("hop-interval"))
+	if hopInterval <= 0 {
+		hopInterval, _ = strconv.Atoi(u.Query().Get("hop_interval"))
+	}
 	alpn := strings.Split(alpns, ",")
 	if alpns == "" {
 		alpn = nil
@@ -124,6 +138,7 @@ func DecodeHY2URL(s string) (HY2, error) {
 	obfs := u.Query().Get("obfs")
 	obfsPassword := u.Query().Get("obfs-password")
 	clientFingerprint := u.Query().Get("fp")
+	fingerprint := sanitizeCertificateFingerprint(u.Query().Get("pinSHA256"))
 	name := u.Fragment
 	// 如果没有设置 Name，则使用 Host:Port 作为 Fragment
 	if name == "" {
@@ -143,6 +158,7 @@ func DecodeHY2URL(s string) (HY2, error) {
 		fmt.Println("obfs:", obfs)
 		fmt.Println("obfsPassword:", obfsPassword)
 		fmt.Println("fp:", clientFingerprint)
+		fmt.Println("fingerprint:", fingerprint)
 		fmt.Println("name:", name)
 	}
 	return HY2{
@@ -150,6 +166,7 @@ func DecodeHY2URL(s string) (HY2, error) {
 		Host:              server,
 		Port:              port,
 		MPort:             mport,
+		HopInterval:       hopInterval,
 		Insecure:          insecure,
 		Auth:              auth,
 		UpMbps:            upMbps,
@@ -160,6 +177,7 @@ func DecodeHY2URL(s string) (HY2, error) {
 		Obfs:              obfs,
 		ObfsPassword:      obfsPassword,
 		ClientFingerprint: clientFingerprint,
+		Fingerprint:       fingerprint,
 	}, nil
 }
 
@@ -171,15 +189,17 @@ func ConvertProxyToHy2(proxy Proxy) HY2 {
 		Host:              proxy.Server,
 		Port:              int(proxy.Port),
 		MPort:             proxy.Ports,
+		HopInterval:       proxy.HopInterval,
 		Auth:              proxy.Auth_str,
-		UpMbps:            proxy.Up,
-		DownMbps:          proxy.Down,
+		UpMbps:            int(proxy.Up),
+		DownMbps:          int(proxy.Down),
 		ALPN:              proxy.Alpn,
 		Name:              proxy.Name,
 		Sni:               proxy.Sni,
 		Obfs:              proxy.Obfs,
 		ObfsPassword:      proxy.Obfs_password,
 		ClientFingerprint: proxy.Client_fingerprint,
+		Fingerprint:       sanitizeCertificateFingerprint(proxy.Fingerprint),
 		Peer:              proxy.Peer,
 	}
 
@@ -207,9 +227,12 @@ func buildHY2Proxy(link Urls, config OutputConfig) (Proxy, error) {
 		hy2.Name = fmt.Sprintf("%s:%s", hy2.Host, utils.GetPortString(hy2.Port))
 	}
 	skipCert := config.Cert || hy2.Insecure == 1
-	proxy := Proxy{Name: hy2.Name, Type: "hysteria2", Server: hy2.Host, Auth: hy2.Auth, Sni: hy2.Sni, Alpn: hy2.ALPN, Obfs: hy2.Obfs, Password: hy2.Password, Obfs_password: hy2.ObfsPassword, Up: hy2.UpMbps, Down: hy2.DownMbps, Up_Speed: hy2.UpMbps, Down_Speed: hy2.DownMbps, Udp: true, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}
+	proxy := Proxy{Name: hy2.Name, Type: "hysteria2", Server: hy2.Host, Auth: hy2.Auth, Sni: hy2.Sni, Alpn: hy2.ALPN, Obfs: hy2.Obfs, Password: hy2.Password, Obfs_password: hy2.ObfsPassword, Client_fingerprint: hy2.ClientFingerprint, Fingerprint: hy2.Fingerprint, Up: Mbps(hy2.UpMbps), Down: Mbps(hy2.DownMbps), Up_Speed: Mbps(hy2.UpMbps), Down_Speed: Mbps(hy2.DownMbps), Udp: true, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}
 	if hy2.MPort != "" {
 		proxy.Ports = hy2.MPort
+		if hy2.HopInterval > 0 {
+			proxy.HopInterval = hy2.HopInterval
+		}
 	} else {
 		proxy.Port = FlexPort(utils.GetPortInt(hy2.Port))
 	}
@@ -217,7 +240,7 @@ func buildHY2Proxy(link Urls, config OutputConfig) (Proxy, error) {
 }
 
 // buildHY2SurgeLine 将 Hysteria2 链接转换为 Surge 节点行。
-// Surge 导出仅使用当前受支持的密码、端口与 TLS 相关字段，属于精简映射而非完整保真。
+// Surge 导出仅使用当前受支持的密码、端口、端口跳跃与 TLS 相关字段，属于精简映射而非完整保真。
 func buildHY2SurgeLine(link string, config OutputConfig) (string, string, error) {
 	hy2, err := DecodeHY2URL(link)
 	if err != nil {
@@ -225,9 +248,84 @@ func buildHY2SurgeLine(link string, config OutputConfig) (string, string, error)
 	}
 	server := replaceSurgeHost(hy2.Host, config)
 	skipCert := config.Cert || hy2.Insecure == 1
-	line := fmt.Sprintf("%s = hysteria2, %s, %d, password=%s, udp-relay=%t, skip-cert-verify=%t", hy2.Name, server, utils.GetPortInt(hy2.Port), hy2.Password, true, skipCert)
+	port := utils.GetPortInt(hy2.Port)
+	// 端口跳跃：hy2:// 的 mport 透传为 Surge hysteria2 的 port-hopping。
+	// 先统一做白名单校验并规范化分隔符；非法或空串则本行不输出 port-hopping。
+	mphop := surgePortHopping(hy2.MPort)
+	// 主端口必须为 1-65535：显式 :0 或越界值会被 Surge 判为 invalid port。
+	if port < 1 || port > 65535 {
+		if mphop != "" {
+			port = mportFirstPort(mphop)
+		}
+		if port < 1 || port > 65535 {
+			port = 443
+		}
+	}
+	line := fmt.Sprintf("%s = hysteria2, %s, %d, password=%s, udp-relay=%t, skip-cert-verify=%t", hy2.Name, server, port, hy2.Password, true, skipCert)
 	if hy2.Sni != "" {
 		line = fmt.Sprintf("%s, sni=%s", line, hy2.Sni)
 	}
+	if hy2.Fingerprint != "" {
+		line = fmt.Sprintf("%s, server-cert-fingerprint-sha256=%s", line, hy2.Fingerprint)
+	}
+	if mphop != "" {
+		line = fmt.Sprintf("%s, port-hopping=%s", line, mphop)
+	}
 	return line, hy2.Name, nil
+}
+
+// surgePortHopping 将 Hysteria2/mihomo 的 mport 端口跳跃串规范化为 Surge 语法（分号连接）。
+func surgePortHopping(mport string) string {
+	mport = strings.TrimSpace(mport)
+	if mport == "" || strings.Contains(mport, ";") {
+		return ""
+	}
+	mport = strings.ReplaceAll(mport, "/", ",")
+
+	segments := strings.Split(mport, ",")
+	normalized := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		value, ok := normalizePortRange(seg)
+		if !ok {
+			return ""
+		}
+		normalized = append(normalized, value)
+	}
+	return strings.Join(normalized, ";")
+}
+
+func normalizePortRange(seg string) (string, bool) {
+	parts := strings.Split(strings.TrimSpace(seg), "-")
+	if len(parts) < 1 || len(parts) > 2 {
+		return "", false
+	}
+	lo, ok := portBound(strings.TrimSpace(parts[0]))
+	if !ok {
+		return "", false
+	}
+	if len(parts) == 1 {
+		return strconv.Itoa(lo), true
+	}
+	hi, ok := portBound(strings.TrimSpace(parts[1]))
+	if !ok || lo > hi {
+		return "", false
+	}
+	return fmt.Sprintf("%d-%d", lo, hi), true
+}
+
+func portBound(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+func mportFirstPort(portHopping string) int {
+	firstSegment := strings.SplitN(portHopping, ";", 2)[0]
+	firstPort := strings.SplitN(firstSegment, "-", 2)[0]
+	if n, ok := portBound(firstPort); ok {
+		return n
+	}
+	return 0
 }

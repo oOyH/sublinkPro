@@ -22,6 +22,7 @@ import (
 type Node struct {
 	ID                    int    `gorm:"primaryKey"`
 	Link                  string //出站代理原始连接
+	ClashExtra            string `gorm:"type:text" json:"-"` // 仅供 Clash/Mihomo 导出恢复的未知节点属性
 	LinkHash              string `gorm:"size:64;uniqueIndex" json:"-"`
 	Name                  string //系统内节点名称
 	LinkName              string //节点原始名称
@@ -197,7 +198,7 @@ func normalizeStoredNodeLink(node *Node) {
 		return
 	}
 
-	if proxy, err := protocol.LinkToProxy(protocol.Urls{Url: node.Link}, protocol.OutputConfig{}); err == nil {
+	if proxy, err := protocol.LinkToProxy(protocol.Urls{Url: node.Link, ClashExtra: node.ClashExtra}, protocol.OutputConfig{}); err == nil {
 		if proxy.Type == "vless" && proxy.Network == "xhttp" {
 			if normalizedLink, encodeErr := protocol.EncodeProxyLink(proxy); encodeErr == nil && normalizedLink != "" {
 				node.Link = normalizedLink
@@ -275,7 +276,7 @@ func (node *Node) Update() error {
 	}
 	node.UpdatedAt = time.Now()
 	// Write-Through: 先写数据库
-	err := database.DB.Model(node).Select("Name", "Link", "LinkHash", "DialerProxyName", "Group", "LinkName", "LinkAddress", "LinkHost", "LinkPort", "LinkCountry", "Protocol", "ContentHash", "UpdatedAt").Updates(node).Error
+	err := database.DB.Model(node).Select("Name", "Link", "ClashExtra", "LinkHash", "DialerProxyName", "Group", "LinkName", "LinkAddress", "LinkHost", "LinkPort", "LinkCountry", "Protocol", "ContentHash", "UpdatedAt").Updates(node).Error
 	if err != nil {
 		return err
 	}
@@ -283,6 +284,7 @@ func (node *Node) Update() error {
 	if cachedNode, ok := nodeCache.Get(node.ID); ok {
 		cachedNode.Name = node.Name
 		cachedNode.Link = node.Link
+		cachedNode.ClashExtra = node.ClashExtra
 		cachedNode.LinkHash = node.LinkHash
 		cachedNode.DialerProxyName = node.DialerProxyName
 		cachedNode.Group = node.Group
@@ -1600,13 +1602,15 @@ func UpdateNodesBySourceID(sourceID int, sourceName string, group string) error 
 	return nil
 }
 
-// NodeInfoUpdate 节点信息更新项（用于订阅拉取时批量更新名称/链接）
+// NodeInfoUpdate 节点信息更新项（用于订阅拉取时批量更新名称/链接/扩展属性）
 type NodeInfoUpdate struct {
-	ID         int
-	Name       string
-	LinkName   string
-	Link       string
-	SourceSort int
+	ID          int
+	Name        string
+	LinkName    string
+	Link        string
+	ClashExtra  string
+	ContentHash string
+	SourceSort  int
 }
 
 // BatchUpdateNodeInfo 批量更新节点的名称和链接信息
@@ -1617,13 +1621,22 @@ func BatchUpdateNodeInfo(updates []NodeInfoUpdate) (int, error) {
 	}
 
 	successCount := 0
+	now := time.Now()
 	for _, u := range updates {
-		err := database.DB.Model(&Node{}).Where("id = ?", u.ID).Updates(map[string]interface{}{
+		linkHash := hashNodeLink(u.Link)
+		fields := map[string]interface{}{
 			"name":        u.Name,
 			"link_name":   u.LinkName,
 			"link":        u.Link,
+			"link_hash":   linkHash,
+			"clash_extra": u.ClashExtra,
 			"source_sort": u.SourceSort,
-		}).Error
+			"updated_at":  now,
+		}
+		if u.ContentHash != "" {
+			fields["content_hash"] = u.ContentHash
+		}
+		err := database.DB.Model(&Node{}).Where("id = ?", u.ID).Updates(fields).Error
 		if err != nil {
 			utils.Warn("更新节点信息失败 ID=%d: %v", u.ID, err)
 			continue
@@ -1635,7 +1648,13 @@ func BatchUpdateNodeInfo(updates []NodeInfoUpdate) (int, error) {
 			cachedNode.Name = u.Name
 			cachedNode.LinkName = u.LinkName
 			cachedNode.Link = u.Link
+			cachedNode.LinkHash = linkHash
+			cachedNode.ClashExtra = u.ClashExtra
+			if u.ContentHash != "" {
+				cachedNode.ContentHash = u.ContentHash
+			}
 			cachedNode.SourceSort = u.SourceSort
+			cachedNode.UpdatedAt = now
 			nodeCache.Set(u.ID, cachedNode)
 		}
 	}
@@ -1778,11 +1797,23 @@ func GetAllProtocols() []string {
 	return protocols
 }
 
-// GetNodeByName 根据节点名称获取节点
+// GetNodeByName 根据节点名称获取节点（优先匹配显示名称 Name，未命中时回退匹配原始名称 LinkName）
 func GetNodeByName(name string) (*Node, bool) {
-	nodes := nodeCache.GetByIndex("name", name)
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return nil, false
+	}
+	nodes := nodeCache.GetByIndex("name", trimmed)
 	if len(nodes) > 0 {
-		return &nodes[0], true
+		n := nodes[0]
+		return &n, true
+	}
+	matched := nodeCache.Filter(func(n Node) bool {
+		return strings.TrimSpace(n.LinkName) == trimmed
+	})
+	if len(matched) > 0 {
+		n := matched[0]
+		return &n, true
 	}
 	return nil, false
 }

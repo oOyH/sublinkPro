@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"fmt"
+	"strings"
 	"sublink/constants"
 	"sublink/models"
 	"sublink/node"
@@ -229,6 +230,12 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	if !useAdaptiveLatency {
 		latencySem = make(chan struct{}, latencyConcurrency)
 	}
+
+	// 仅 TCP 模式并发解锁，每个任务最多同时检测 4 个节点，避免与下载测速争抢带宽。
+	var unlockSem chan struct{}
+	if speedTestMode == "tcp" && detectUnlock {
+		unlockSem = make(chan struct{}, 4)
+	}
 	var latencyWg sync.WaitGroup
 
 	for i, node := range nodes {
@@ -274,10 +281,11 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 			default:
 			}
 
-			// 使用 Mihomo URLTest 测量延迟
+			// 使用 Mihomo URLTest 测量延迟（自动解析节点前置代理链）
 			// TCP模式下需要检测IP（因为没有速度测试阶段），mihomo模式在速度阶段检测
 			detectIPInLatency := detectCountry && speedTestMode == "tcp"
 			detectQualityInLatency := detectQuality && speedTestMode == "tcp"
+			dialerLinks := resolveNodeDialerChain(n)
 			latency, landingIP, qualityInfo, err := mihomo.MihomoDelayTest(
 				n.Link,
 				latencyTestUrl,
@@ -287,13 +295,39 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				landingIPUrl,
 				detectQualityInLatency,
 				qualityCheckURL,
+				dialerLinks...,
 			)
+
+			// TCP模式下先更新落地IP和国家，供解锁检测使用
+			if detectIPInLatency && landingIP != "" {
+				n.LandingIP = landingIP
+				countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
+				if geoErr == nil && countryCode != "" {
+					n.LinkCountry = countryCode
+					utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", n.Name, landingIP, countryCode)
+				}
+			}
+
+			// 在结果锁外检测解锁。延迟测试失败的节点仍可能访问部分平台。
+			if unlockSem != nil {
+				select {
+				case unlockSem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				if ctx.Err() == nil {
+					summary := unlock.CheckUnlock(n.Link, speedTestTimeout, n.LinkCountry, unlockProviders, dialerLinks...)
+					n.UnlockSummary = models.BuildUnlockSummaryJSON(summary)
+					n.UnlockCheckAt = summary.UpdatedAt
+				}
+				<-unlockSem
+			}
 
 			mu.Lock()
 			defer mu.Unlock()
 
 			// 再次检查取消状态
-			if cancelled {
+			if ctx.Err() != nil {
 				return
 			}
 
@@ -339,16 +373,6 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 					n.DelayTime = latency
 					n.DelayStatus = constants.StatusSuccess
 
-					// TCP模式下处理落地IP检测结果
-					if landingIP != "" {
-						n.LandingIP = landingIP
-						countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
-						if geoErr == nil && countryCode != "" {
-							n.LinkCountry = countryCode
-							utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", n.Name, landingIP, countryCode)
-						}
-					}
-
 					// 持久化Host：测速成功时从 link 解析服务器地址并解析DNS
 					if persistHost {
 						hostInfo := mihomo.GetProxyServerFromLink(n.Link)
@@ -368,13 +392,6 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 							}
 						}
 					}
-				}
-
-				if detectUnlock {
-					unlockSummary := unlock.CheckUnlock(n.Link, speedTestTimeout, n.LinkCountry, unlockProviders)
-					nodeResults[idx].unlock = unlockSummary
-					n.UnlockSummary = models.BuildUnlockSummaryJSON(unlockSummary)
-					n.UnlockCheckAt = unlockSummary.UpdatedAt
 				}
 
 				n.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
@@ -455,6 +472,11 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 		if !useAdaptiveSpeed {
 			speedSem = make(chan struct{}, speedConcurrency)
 		}
+		// 阶段二解锁检测同样在结果锁外执行并限流，避免网络 I/O 阻塞全局互斥锁。
+		var speedUnlockSem chan struct{}
+		if detectUnlock {
+			speedUnlockSem = make(chan struct{}, 4)
+		}
 		var speedWg sync.WaitGroup
 
 		for i := range nodeResults {
@@ -482,10 +504,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				if detectQuality {
 					resetNodeQualityInfo(&nr.node)
 				}
-				if detectUnlock {
-					nr.node.UnlockSummary = models.BuildUnlockSummaryJSON(nr.unlock)
-					nr.node.UnlockCheckAt = nr.unlock.UpdatedAt
-				}
+				// mihomo 模式下延迟失败节点不进入阶段二测速与解锁，保留其原有解锁记录。
 				nr.node.Speed = -1
 				nr.node.SpeedStatus = constants.StatusError // 因延迟失败无法测速
 				nr.node.DelayTime = -1
@@ -545,7 +564,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				default:
 				}
 
-				// 速度测试（延迟已在阶段一获取，同时可选检测落地IP）
+				// 速度测试（延迟已在阶段一获取，同时可选检测落地IP；自动解析前置代理链）
+				dialerLinks := resolveNodeDialerChain(result.node)
 				speed, _, bytesDownloaded, landingIP, qualityInfo, err := mihomo.MihomoSpeedTest(
 					result.node.Link,
 					speedTestUrl,
@@ -556,13 +576,58 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 					qualityCheckURL,
 					speedRecordMode,
 					peakSampleInterval,
+					dialerLinks...,
 				)
+
+				// 锁外预处理落地国家、Host DNS 解析与解锁检测，避免阻塞全局结果锁 mu
+				resolvedCountry := result.node.LinkCountry
+				if err == nil && landingIP != "" {
+					countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
+					if geoErr == nil && countryCode != "" {
+						resolvedCountry = countryCode
+						utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", result.node.Name, landingIP, countryCode)
+					}
+				}
+
+				if err == nil && persistHost {
+					hostInfo := mihomo.GetProxyServerFromLink(result.node.Link)
+					// 只处理域名，跳过已是IP的地址
+					if hostInfo.Server != "" && !hostInfo.IsIP {
+						if resolvedIP, dnsSource := mihomo.ResolveProxyHost(hostInfo.Server); resolvedIP != "" {
+							hostMu.Lock()
+							hostMappings = append(hostMappings, models.HostMappingInfo{
+								Hostname:  hostInfo.Server,
+								IP:        resolvedIP,
+								NodeName:  result.node.Name,
+								Group:     result.node.Group,
+								Source:    result.node.Source,
+								DNSSource: dnsSource,
+							})
+							hostMu.Unlock()
+						}
+					}
+				}
+
+				var unlockSummary models.UnlockSummary
+				hasUnlockResult := false
+				if speedUnlockSem != nil {
+					select {
+					case speedUnlockSem <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+					if ctx.Err() == nil {
+						unlockSummary = unlock.CheckUnlock(result.node.Link, speedTestTimeout, resolvedCountry, unlockProviders, dialerLinks...)
+						hasUnlockResult = true
+					}
+					<-speedUnlockSem
+				}
 
 				mu.Lock()
 				defer mu.Unlock()
 
 				// 再次检查取消状态
-				if cancelled {
+				if cancelled || ctx.Err() != nil {
 					return
 				}
 
@@ -646,39 +711,16 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						"latency": result.latency,
 					}
 
-					// 处理落地IP检测结果（已由MihomoSpeedTest内部完成）
+					// 应用锁外解析好的落地IP与国家结果
 					if landingIP != "" {
 						result.node.LandingIP = landingIP
-						countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
-						if geoErr == nil && countryCode != "" {
-							result.node.LinkCountry = countryCode
-							utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", result.node.Name, landingIP, countryCode)
-						}
-					}
-
-					// 持久化Host：测速成功时从 link 解析服务器地址并解析DNS
-					if persistHost {
-						hostInfo := mihomo.GetProxyServerFromLink(result.node.Link)
-						// 只处理域名，跳过已是IP的地址
-						if hostInfo.Server != "" && !hostInfo.IsIP {
-							if resolvedIP, dnsSource := mihomo.ResolveProxyHost(hostInfo.Server); resolvedIP != "" {
-								hostMu.Lock()
-								hostMappings = append(hostMappings, models.HostMappingInfo{
-									Hostname:  hostInfo.Server,
-									IP:        resolvedIP,
-									NodeName:  result.node.Name,
-									Group:     result.node.Group,
-									Source:    result.node.Source,
-									DNSSource: dnsSource,
-								})
-								hostMu.Unlock()
-							}
+						if resolvedCountry != "" {
+							result.node.LinkCountry = resolvedCountry
 						}
 					}
 				}
 
-				if detectUnlock {
-					unlockSummary := unlock.CheckUnlock(result.node.Link, speedTestTimeout, result.node.LinkCountry, unlockProviders)
+				if hasUnlockResult {
 					result.unlock = unlockSummary
 					result.node.UnlockSummary = models.BuildUnlockSummaryJSON(unlockSummary)
 					result.node.UnlockCheckAt = unlockSummary.UpdatedAt
@@ -955,4 +997,74 @@ func ExecuteNodeCheckWithProfile(profileID int, nodeIDs []int, trigger models.Ta
 	if err := profile.UpdateLastRunTime(&now); err != nil {
 		utils.Warn("更新策略执行时间失败: %v", err)
 	}
+}
+
+const maxDialerProxyHops = 5
+
+// resolveNodeDialerChain 解析节点配置的前置代理链（从最外层入口到直接前置代理）。
+// 支持按节点 Name 或 LinkName 查找，自动防范自引用/环路，且在目标为策略组名（非具体节点）时静默回退直连。
+func resolveNodeDialerChain(node models.Node) []string {
+	dialerName := strings.TrimSpace(node.DialerProxyName)
+	if dialerName == "" {
+		return nil
+	}
+
+	visitedIDs := map[int]bool{}
+	if node.ID > 0 {
+		visitedIDs[node.ID] = true
+	}
+	visitedNames := map[string]bool{}
+	if name := strings.TrimSpace(node.Name); name != "" {
+		visitedNames[name] = true
+	}
+	if linkName := strings.TrimSpace(node.LinkName); linkName != "" {
+		visitedNames[linkName] = true
+	}
+
+	var reversed []string
+	current := dialerName
+	for hop := 0; hop < maxDialerProxyHops && current != ""; hop++ {
+		if visitedNames[current] {
+			utils.Warn("节点 [%s] 检测到前置代理循环引用: %s，已中断解析", node.Name, current)
+			return nil
+		}
+		dialerNode, found := models.GetNodeByName(current)
+		if !found || dialerNode == nil {
+			if hop == 0 {
+				utils.Debug("节点 [%s] 前置代理 [%s] 未匹配到具体节点（可能为策略组），测速将回退直连", node.Name, current)
+				return nil
+			}
+			break
+		}
+		if dialerNode.ID > 0 && visitedIDs[dialerNode.ID] {
+			utils.Warn("节点 [%s] 检测到前置代理节点环路 ID=%d，已中断解析", node.Name, dialerNode.ID)
+			return nil
+		}
+		if dialerNode.ID > 0 {
+			visitedIDs[dialerNode.ID] = true
+		}
+		visitedNames[current] = true
+		if dn := strings.TrimSpace(dialerNode.Name); dn != "" {
+			visitedNames[dn] = true
+		}
+		if dln := strings.TrimSpace(dialerNode.LinkName); dln != "" {
+			visitedNames[dln] = true
+		}
+		if trimmedLink := strings.TrimSpace(dialerNode.Link); trimmedLink != "" {
+			reversed = append(reversed, trimmedLink)
+		}
+		current = strings.TrimSpace(dialerNode.DialerProxyName)
+	}
+	if current != "" {
+		utils.Warn("节点 [%s] 前置代理链超过最大跳数 (%d)，已截断剩余前置节点 [%s]", node.Name, maxDialerProxyHops, current)
+	}
+
+	if len(reversed) == 0 {
+		return nil
+	}
+	// 反转为 [最外层入口, ..., 直接前置代理]
+	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+	return reversed
 }

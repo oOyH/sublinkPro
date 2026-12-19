@@ -16,7 +16,7 @@ import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
 // project imports
 import SearchableNodeSelect from 'components/SearchableNodeSelect';
-import { getNodeColorChipSx, getNodeDialogPaperSx, getNodeFieldControlSx, getNodeThemeTokens } from '../nodeTheme';
+import { getNodeActionButtonSx, getNodeColorChipSx, getNodeDialogPaperSx, getNodeFieldControlSx, getNodeThemeTokens } from '../nodeTheme';
 
 /**
  * 添加/编辑节点对话框
@@ -60,7 +60,8 @@ export default function NodeDialog({
             label="节点链接"
             value={nodeForm.link}
             onChange={(e) => setNodeForm({ ...nodeForm, link: e.target.value })}
-            placeholder="支持输入：各类代理链接（vmess://、vless://、wireguard:// 等）、WireGuard 标准配置文件（包含 [Interface] 和 [Peer]）、Clash YAML 配置（包含 proxies 字段）、Base64 订阅链接。多行使用回车分隔"
+            placeholder="支持粘贴代理链接（VLESS/VMess/Trojan/HY2/TUIC/AnyTLS/SS/SSR/WireGuard 等）、Clash YAML（含 proxies，自动保留高级扩展属性）或 Base64 订阅；多行用回车分隔"
+            helperText={isEdit ? '修改链接内容后会自动重新计算协议指纹与节点哈希' : '导入 Clash YAML 节点时会自动保留 ECH、REALITY、XHTTP 与未建模高级字段'}
             sx={fieldControlSx}
           />
           {isEdit && (
@@ -144,10 +145,12 @@ export default function NodeDialog({
           />
         </Stack>
       </DialogContent>
-      <DialogActions sx={{ bgcolor: tokens.mutedPanelSurface, borderTop: '1px solid', borderColor: tokens.panelBorder }}>
-        <Button onClick={onClose}>关闭</Button>
-        <Button variant="contained" onClick={onSubmit}>
-          确定
+      <DialogActions sx={{ px: 3, py: 1.75, gap: 1, bgcolor: tokens.mutedPanelSurface, borderTop: '1px solid', borderColor: tokens.panelBorder }}>
+        <Button onClick={onClose} sx={getNodeActionButtonSx(theme, tokens, theme.palette.text.secondary)}>
+          取消
+        </Button>
+        <Button variant="contained" onClick={onSubmit} sx={getNodeActionButtonSx(theme, tokens, theme.palette.primary.main, { variant: 'solid' })}>
+          {isEdit ? '保存修改' : '导入节点'}
         </Button>
       </DialogActions>
     </Dialog>

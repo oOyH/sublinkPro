@@ -120,7 +120,8 @@ export default function AirportFormDialog({
                 size="small"
                 label="订阅地址"
                 value={airportForm.url}
-                helperText="支持 Clash YAML 订阅和 V2Ray Base64 订阅"
+                placeholder="https://example.com/subscribe?token=..."
+                helperText="支持 Clash YAML（含 proxy-providers 自动展开）、V2Ray Base64 与明文链接订阅；同步异常时自动回滚保留旧节点"
                 onChange={(e) => setAirportForm({ ...airportForm, url: e.target.value })}
               />
               <Autocomplete
@@ -341,14 +342,40 @@ export default function AirportFormDialog({
         sx={{
           px: 3,
           py: 2,
+          gap: 1,
           bgcolor: mutedPanelSurface,
           borderTop: '1px solid',
           borderColor: panelBorder
         }}
       >
-        <Button onClick={onClose}>取消</Button>
-        <Button variant="contained" onClick={onSubmit}>
-          确定
+        <Button
+          onClick={onClose}
+          sx={{
+            borderRadius: 2,
+            px: 2,
+            transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.18s ease',
+            '&:active': { transform: 'scale(0.97)' }
+          }}
+        >
+          取消
+        </Button>
+        <Button
+          variant="contained"
+          onClick={onSubmit}
+          sx={{
+            borderRadius: 2,
+            px: 2.5,
+            fontWeight: 600,
+            boxShadow: `0 6px 14px ${withAlpha(palette.primary.main, isDark ? 0.28 : 0.18)}`,
+            transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease',
+            '&:hover': {
+              transform: 'translateY(-1px)',
+              boxShadow: `0 10px 20px ${withAlpha(palette.primary.main, isDark ? 0.36 : 0.24)}`
+            },
+            '&:active': { transform: 'translateY(0) scale(0.97)' }
+          }}
+        >
+          {isEdit ? '保存机场' : '添加机场'}
         </Button>
       </DialogActions>
     </Dialog>

@@ -1,19 +1,25 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"sublink/models"
 	"sublink/node"
 	"sublink/node/protocol"
 	"sublink/utils"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"gopkg.in/yaml.v3"
 )
 
 const subscriptionNameContextKey = "resolvedSubscriptionName"
@@ -106,9 +112,9 @@ func GetClient(c *gin.Context) {
 	// 保存 ShareID 到上下文，供IP日志记录使用
 	c.Set("shareID", share.ID)
 
-	// 判断是否带客户端参数
-	switch ClientIndex {
-	case "clash":
+	// 判断是否带客户端参数（大小写不敏感，支持 mihomo 别名与内置纯文本 uri）
+	switch strings.ToLower(strings.TrimSpace(ClientIndex)) {
+	case "clash", "mihomo":
 		GetClash(c)
 		return
 	case "surge":
@@ -117,36 +123,36 @@ func GetClient(c *gin.Context) {
 	case "v2ray":
 		GetV2ray(c)
 		return
+	case "uri", "plain":
+		GetURI(c)
+		return
 	}
 
 	// 自动识别客户端
-	ClientList := []string{"clash", "surge"}
-	for k, v := range c.Request.Header {
-		if k == "User-Agent" {
-			for _, UserAgent := range v {
-				if UserAgent == "" {
-					fmt.Println("User-Agent为空")
-				}
-				for _, client := range ClientList {
-					if strings.Contains(strings.ToLower(UserAgent), strings.ToLower(client)) {
-						switch client {
-						case "clash":
-							GetClash(c)
-							return
-						case "surge":
-							GetSurge(c)
-							return
-						default:
-							fmt.Println("未知客户端")
-						}
-					}
-				}
-				GetV2ray(c)
-			}
-		}
+	ua := strings.ToLower(c.GetHeader("User-Agent"))
+	if strings.Contains(ua, "clash") || strings.Contains(ua, "mihomo") {
+		GetClash(c)
+		return
 	}
+	if strings.Contains(ua, "surge") {
+		GetSurge(c)
+		return
+	}
+	GetV2ray(c)
 }
+
+var subscriptionURIPrefix = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+
+// GetURI 输出纯文本逐行节点 URI 订阅（不进行 Base64 编码）。
+func GetURI(c *gin.Context) {
+	renderLinkSubscription(c, true)
+}
+
 func GetV2ray(c *gin.Context) {
+	renderLinkSubscription(c, false)
+}
+
+func renderLinkSubscription(c *gin.Context, plainURI bool) {
 	var sub models.Subcription
 	subName, ok := resolvedSubscriptionNameOrWriteError(c)
 	if !ok {
@@ -158,78 +164,250 @@ func GetV2ray(c *gin.Context) {
 		c.Writer.WriteString("找不到这个订阅:" + subName)
 		return
 	}
-	err = sub.GetSub("v2ray")
+	clientType := "v2ray"
+	if plainURI {
+		clientType = "uri"
+	}
+	err = sub.GetSub(clientType)
 	if err != nil {
 		c.Writer.WriteString("读取错误")
 		return
 	}
-	baselist := ""
 
 	// 根据配置决定是否实时刷新用量信息
 	if sub.RefreshUsageOnRequest {
 		node.RefreshUsageForSubscriptionNodes(sub.Nodes)
 	}
 	c.Writer.Header().Set("subscription-userinfo", getSubscriptionUsage(sub.Nodes))
+	if plainURI {
+		c.Writer.Header().Set("profile-title", url.QueryEscape(subName))
+	}
 	c.Set("subname", subName)
+	filename := fmt.Sprintf("%s.txt", subName)
+	encodedFilename := url.QueryEscape(filename)
+	c.Writer.Header().Set("Content-Disposition", "inline; filename*=utf-8''"+encodedFilename)
+	if plainURI {
+		c.Writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	} else {
+		c.Writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	}
 	// 如果是HEAD请求将不进行订阅内容相关输出
 	if c.Request.Method == "HEAD" {
 		return
 	}
 
+	var linksBuf strings.Builder
+	appendLink := func(link string) {
+		trimmed := strings.TrimSpace(link)
+		if plainURI {
+			prefix := subscriptionURIPrefix.FindStringIndex(trimmed)
+			if prefix == nil || prefix[1] == len(trimmed) {
+				return
+			}
+			linksBuf.WriteString(trimmed)
+			linksBuf.WriteByte('\n')
+			return
+		}
+		linksBuf.WriteString(link)
+		linksBuf.WriteByte('\n')
+	}
+
 	for idx, v := range sub.Nodes {
 		// 应用预处理规则到 LinkName
 		processedLinkName := utils.PreprocessNodeName(sub.NodeNamePreprocess, v.LinkName)
-		// 应用重命名规则
 		nodeLink := v.Link
 		if sub.NodeNameRule != "" {
-			newName := utils.RenameNode(sub.NodeNameRule, models.BuildNodeRenameInfo(v, processedLinkName, protocol.GetProtocolFromLink(v.Link), idx+1))
-			nodeLink = utils.RenameNodeLink(v.Link, newName)
+			nodeLink = buildRenamedNodeLink(v, processedLinkName, sub.NodeNameRule, v.Link, idx+1)
 		}
+		multiLinks := splitMultiNodeLinks(v.Link)
 		switch {
 		// 如果包含多条节点
-		case strings.Contains(v.Link, ","):
-			links := strings.Split(v.Link, ",")
+		case len(multiLinks) > 1:
 			// 对每个链接应用重命名
 			if sub.NodeNameRule != "" {
-				for i, link := range links {
-					newName := utils.RenameNode(sub.NodeNameRule, models.BuildNodeRenameInfo(v, processedLinkName, protocol.GetProtocolFromLink(link), idx+1))
-					links[i] = utils.RenameNodeLink(link, newName)
+				for i, link := range multiLinks {
+					multiLinks[i] = buildRenamedNodeLink(v, processedLinkName, sub.NodeNameRule, link, idx+1)
 				}
 			}
-			baselist += strings.Join(links, "\n") + "\n"
+			for _, link := range multiLinks {
+				appendLink(link)
+			}
 			continue
 		//如果是订阅转换（以 http:// 或 https:// 开头，但不是HTTP/HTTPS代理节点）
 		case (strings.HasPrefix(v.Link, "http://") || strings.HasPrefix(v.Link, "https://")) && !protocol.IsHTTPLink(v.Link):
 			resp, err := http.Get(v.Link)
 			if err != nil {
 				utils.Error("Error getting link: %v", err)
+				if plainURI {
+					continue
+				}
 				return
 			}
-			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
-			nodes := utils.Base64Decode(string(body))
-			baselist += nodes + "\n"
+			_ = resp.Body.Close()
+			rawText := string(body)
+			if !plainURI || !strings.Contains(rawText, "://") {
+				rawText = utils.Base64Decode(rawText)
+			}
+			if plainURI {
+				for _, line := range strings.Split(rawText, "\n") {
+					appendLink(line)
+				}
+			} else {
+				linksBuf.WriteString(rawText)
+				linksBuf.WriteByte('\n')
+			}
 		// 默认
 		default:
-			baselist += nodeLink + "\n"
+			appendLink(nodeLink)
 		}
 	}
-	filename := fmt.Sprintf("%s.txt", subName)
-	encodedFilename := url.QueryEscape(filename)
-	c.Writer.Header().Set("Content-Disposition", "inline; filename*=utf-8''"+encodedFilename)
-	c.Writer.Header().Set("Content-Type", "text/html; charset=utf-8")
 
+	output := linksBuf.String()
 	// 执行脚本
 	for _, script := range sub.ScriptsWithSort {
-		res, err := utils.RunScript(script.Content, baselist, "v2ray")
+		res, err := utils.RunScript(script.Content, output, clientType)
 		if err != nil {
 			utils.Error("Script execution failed: %v", err)
 			continue
 		}
-		baselist = res
+		output = res
 	}
-	c.Writer.WriteString(utils.Base64Encode(baselist))
+	if !plainURI {
+		output = utils.Base64Encode(output)
+	}
+	c.Writer.WriteString(output)
 }
+func buildNodeExportName(node models.Node, processedLinkName, nodeNameRule, link string, index int) string {
+	if nodeNameRule == "" {
+		return node.LinkName
+	}
+	return utils.RenameNode(nodeNameRule, models.BuildNodeRenameInfo(node, processedLinkName, protocol.GetProtocolFromLink(link), index))
+}
+
+func buildRenamedNodeLink(node models.Node, processedLinkName, nodeNameRule, link string, index int) string {
+	newName := buildNodeExportName(node, processedLinkName, nodeNameRule, link, index)
+	return utils.RenameNodeLink(link, newName)
+}
+
+// splitMultiNodeLinks 仅在逗号后紧跟已知协议前缀时才按多链接拆分，
+// 避免把单条链接中未编码的逗号参数（如 mport=20000-30000,40000、alpn=h2,http/1.1）误拆碎。
+func splitMultiNodeLinks(raw string) []string {
+	if !strings.Contains(raw, ",") {
+		return []string{raw}
+	}
+	parts := strings.Split(raw, ",")
+	merged := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if len(merged) == 0 {
+			merged = append(merged, trimmed)
+			continue
+		}
+		if hasProxyLinkSchemePrefix(trimmed) {
+			merged = append(merged, trimmed)
+		} else {
+			merged[len(merged)-1] += "," + part
+		}
+	}
+	return merged
+}
+
+func hasProxyLinkSchemePrefix(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	idx := strings.Index(lower, "://")
+	if idx <= 0 {
+		return false
+	}
+	scheme := lower[:idx]
+	switch scheme {
+	case "ss", "ssr", "vmess", "vless", "trojan", "hysteria", "hy", "hysteria2", "hy2", "tuic", "anytls", "socks", "socks5", "socks5h", "http", "https", "wireguard", "wg":
+		return true
+	default:
+		return false
+	}
+}
+
+// uniqueClientProxyName 为客户端导出的代理名称做最终去重。
+// Clash 和 Surge 都使用代理名称做组引用，重名会导致后续引用落到错误节点。
+func uniqueClientProxyName(baseName string, usedNames map[string]int) string {
+	return utils.UniqueClientProxyName(baseName, usedNames)
+}
+
+// buildClashNodeNameMap 预先计算每个节点最终可引用的唯一代理名称。
+// 后续节点链接重命名、代理组和 dialer-proxy 都复用这张表，保证引用名称一致。
+func buildClashNodeNameMap(sub models.Subcription) map[int]string {
+	nodeNameMap := make(map[int]string)
+	usedNames := make(map[string]int)
+	for idx, v := range sub.Nodes {
+		processedLinkName := utils.PreprocessNodeName(sub.NodeNamePreprocess, v.LinkName)
+		finalName := buildNodeExportName(v, processedLinkName, sub.NodeNameRule, v.Link, idx+1)
+		nodeNameMap[v.ID] = uniqueClientProxyName(finalName, usedNames)
+	}
+	return nodeNameMap
+}
+
+// buildUsedClientProxyNames 将已分配的客户端代理名称转为占用表。
+// 多 URL 节点拆分后还会追加多条代理，需要基于已有名称继续分配后缀。
+func buildUsedClientProxyNames(nodeNameMap map[int]string) map[string]int {
+	usedNames := make(map[string]int, len(nodeNameMap))
+	for _, name := range nodeNameMap {
+		trimmedName := strings.TrimSpace(name)
+		if trimmedName == "" {
+			continue
+		}
+		usedNames[trimmedName] = 1
+	}
+	return usedNames
+}
+
+func addDialerProxyNameAlias(aliasToFinal map[string]string, conflicts map[string]bool, alias, finalName string) {
+	alias = strings.TrimSpace(alias)
+	finalName = strings.TrimSpace(finalName)
+	if alias == "" || finalName == "" || conflicts[alias] {
+		return
+	}
+	if existing, exists := aliasToFinal[alias]; exists && existing != finalName {
+		delete(aliasToFinal, alias)
+		conflicts[alias] = true
+		return
+	}
+	aliasToFinal[alias] = finalName
+}
+
+func buildDialerProxyNameMap(nodes []models.Node, nodeNameMap map[int]string) map[string]string {
+	aliasToFinal := make(map[string]string)
+	conflicts := make(map[string]bool)
+	for _, node := range nodes {
+		finalName := nodeNameMap[node.ID]
+		addDialerProxyNameAlias(aliasToFinal, conflicts, finalName, finalName)
+		addDialerProxyNameAlias(aliasToFinal, conflicts, node.LinkName, finalName)
+		addDialerProxyNameAlias(aliasToFinal, conflicts, node.Name, finalName)
+	}
+	return aliasToFinal
+}
+
+func normalizeDialerProxyName(name string, dialerProxyNameMap map[string]string) string {
+	trimmedName := strings.TrimSpace(name)
+	if trimmedName == "" {
+		return ""
+	}
+	if finalName, ok := dialerProxyNameMap[trimmedName]; ok {
+		return finalName
+	}
+	return trimmedName
+}
+
+func resolveClashDialerProxy(node models.Node, finalNodeName string, chainNodeDialerMap map[string]string, targetNodeDialerMap map[int]string, dialerProxyNameMap map[string]string) string {
+	dialerProxy := strings.TrimSpace(node.DialerProxyName)
+	if chainDialer, exists := chainNodeDialerMap[finalNodeName]; exists {
+		dialerProxy = chainDialer
+	} else if targetDialer, exists := targetNodeDialerMap[node.ID]; exists {
+		dialerProxy = targetDialer
+	}
+	return normalizeDialerProxyName(dialerProxy, dialerProxyNameMap)
+}
+
 func GetClash(c *gin.Context) {
 	var sub models.Subcription
 	subName, ok := resolvedSubscriptionNameOrWriteError(c)
@@ -264,16 +442,8 @@ func GetClash(c *gin.Context) {
 	chainRules := models.GetEnabledChainRulesBySubscriptionID(sub.ID)
 
 	// 构建节点ID到最终名称的映射（用于链式代理规则解析）
-	nodeNameMap := make(map[int]string)
-	for idx, v := range sub.Nodes {
-		// 计算节点最终名称
-		processedLinkName := utils.PreprocessNodeName(sub.NodeNamePreprocess, v.LinkName)
-		finalName := v.LinkName // 默认使用原始名称
-		if sub.NodeNameRule != "" {
-			finalName = utils.RenameNode(sub.NodeNameRule, models.BuildNodeRenameInfo(v, processedLinkName, protocol.GetProtocolFromLink(v.Link), idx+1))
-		}
-		nodeNameMap[v.ID] = finalName
-	}
+	nodeNameMap := buildClashNodeNameMap(sub)
+	dialerProxyNameMap := buildDialerProxyNameMap(sub.Nodes, nodeNameMap)
 
 	// 收集自定义代理组
 	customGroups := models.CollectCustomProxyGroups(chainRules, sub.Nodes, nodeNameMap)
@@ -312,42 +482,31 @@ func GetClash(c *gin.Context) {
 		utils.Debug("[ChainProxy] 收集完成: 目标节点=%d, 中间节点=%d", len(targetNodeDialerMap), len(chainNodeDialerMap))
 	}
 
+	// Clash 多 URL 节点会展开成多条 proxy，展开后的名称也必须参与全局去重。
+	clashURLNameCounters := make(map[int]int)
+	clashURLUsedNames := buildUsedClientProxyNames(nodeNameMap)
+
 	// ========== 第二阶段：遍历节点生成配置 ==========
-	for idx, v := range sub.Nodes {
-		// 应用预处理规则到 LinkName
-		processedLinkName := utils.PreprocessNodeName(sub.NodeNamePreprocess, v.LinkName)
-		// 应用重命名规则
-		nodeLink := v.Link
-		if sub.NodeNameRule != "" {
-			newName := utils.RenameNode(sub.NodeNameRule, models.BuildNodeRenameInfo(v, processedLinkName, protocol.GetProtocolFromLink(v.Link), idx+1))
-			nodeLink = utils.RenameNodeLink(v.Link, newName)
-		}
-
+	for _, v := range sub.Nodes {
 		// 计算 dialer-proxy（链式代理规则）
-		dialerProxy := strings.TrimSpace(v.DialerProxyName)
-
 		// 优先级：中间节点映射 > 目标节点映射 > 节点自身设置
 		finalNodeName := nodeNameMap[v.ID]
+		// 使用已唯一化的名称重写链接，确保 proxy.name 与代理组、dialer-proxy 引用一致。
+		nodeLink := utils.RenameNodeLink(v.Link, finalNodeName)
+		dialerProxy := resolveClashDialerProxy(v, finalNodeName, chainNodeDialerMap, targetNodeDialerMap, dialerProxyNameMap)
 
-		// 检查是否作为链路中间节点（最高优先级）
-		if chainDialer, exists := chainNodeDialerMap[finalNodeName]; exists {
-			dialerProxy = chainDialer
-		} else if targetDialer, exists := targetNodeDialerMap[v.ID]; exists && dialerProxy == "" {
-			// 作为目标节点
-			dialerProxy = targetDialer
-		}
-
+		multiLinks := splitMultiNodeLinks(v.Link)
 		switch {
 		// 如果包含多条节点
-		case strings.Contains(v.Link, ","):
-			links := strings.Split(v.Link, ",")
-			for i, link := range links {
-				renamedLink := link
-				if sub.NodeNameRule != "" {
-					newName := utils.RenameNode(sub.NodeNameRule, models.BuildNodeRenameInfo(v, processedLinkName, protocol.GetProtocolFromLink(link), idx+1))
-					renamedLink = utils.RenameNodeLink(link, newName)
+		case len(multiLinks) > 1:
+			for _, link := range multiLinks {
+				clashURLNameCounters[v.ID]++
+				linkName := finalNodeName
+				if clashURLNameCounters[v.ID] > 1 {
+					// 第一条使用节点主名称，后续拆分链接在完整名称末尾追加 -2、-3 等后缀。
+					linkName = uniqueClientProxyName(finalNodeName, clashURLUsedNames)
 				}
-				links[i] = renamedLink
+				renamedLink := utils.RenameNodeLink(link, linkName)
 				urls = append(urls, protocol.Urls{
 					Url:             renamedLink,
 					DialerProxyName: dialerProxy,
@@ -376,6 +535,7 @@ func GetClash(c *gin.Context) {
 			urls = append(urls, protocol.Urls{
 				Url:             nodeLink,
 				DialerProxyName: dialerProxy,
+				ClashExtra:      v.ClashExtra,
 			})
 		}
 	}
@@ -430,7 +590,93 @@ func GetClash(c *gin.Context) {
 		}
 		DecodeClash = []byte(res)
 	}
-	c.Writer.WriteString(string(DecodeClash))
+	// 还原 yaml.v3 转义的国旗与 Emoji（如 \U0001F1ED\U0001F1F0），让 Clash/Mihomo 订阅直出可读字符。
+	c.Writer.WriteString(readableClashYAML(DecodeClash))
+}
+
+// 匹配双引号标量前的 YAML 属性；分隔处可有换行和行注释。
+const yamlBreaks = `\r\n\x{85}\x{2028}\x{2029}`
+
+var clashQuotedProperties = regexp.MustCompile(`^(?:[!&][^ \t` + yamlBreaks + `]*(?:[ \t` + yamlBreaks + `]+|#[^` + yamlBreaks + `]*[` + yamlBreaks + `])+)+"`)
+
+// yaml.v3 会把国旗等字符写成 \UXXXXXXXX。只还原双引号标量里的可打印字符，
+// 保留引号和其他转义，避免改写正则、注释或块文本中的字面反斜杠。
+func readableClashYAML(data []byte) string {
+	if !bytes.Contains(data, []byte(`\U`)) {
+		return string(data)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return string(data)
+	}
+
+	// yaml.Node 的列按字符计数。按节点顺序推进游标，直接在编码结果上取字节区间。
+	pos, line, column := len(data)-len(bytes.TrimPrefix(data, []byte("\uFEFF"))), 1, 1
+	offset := func(n *yaml.Node) int {
+		for pos < len(data) && (line < n.Line || column < n.Column) {
+			r, size := utf8.DecodeRune(data[pos:])
+			pos += size
+			switch r {
+			case '\r':
+				if pos < len(data) && data[pos] == '\n' {
+					pos++
+				}
+				fallthrough
+			case '\n', '\u0085', '\u2028', '\u2029':
+				line, column = line+1, 1
+			default:
+				column++
+			}
+		}
+		return pos
+	}
+	var out strings.Builder
+	last := 0
+	var visit func(*yaml.Node)
+	visit = func(n *yaml.Node) {
+		if n.Kind == yaml.ScalarNode && n.Style&yaml.DoubleQuotedStyle != 0 {
+			i := offset(n)
+			if i >= len(data) {
+				return
+			}
+			if data[i] != '"' {
+				// 节点可能从锚点或显式标签起始，不要误把脚本注释里的引号当成值。
+				prefix := clashQuotedProperties.Find(data[i:])
+				if prefix == nil {
+					return
+				}
+				i += len(prefix) - 1
+			}
+			for i++; i < len(data) && data[i] != '"'; i++ {
+				if data[i] != '\\' {
+					continue
+				}
+				i++ // 已转义的反斜杠不会开始新的 Unicode 转义。
+				if i+9 > len(data) || data[i] != 'U' {
+					continue
+				}
+				value, err := strconv.ParseUint(string(data[i+1:i+9]), 16, 32)
+				if r := rune(value); err == nil && r > 0xffff && unicode.IsPrint(r) {
+					if last == 0 {
+						out.Grow(len(data))
+					}
+					out.Write(data[last : i-1])
+					out.WriteRune(r)
+					last = i + 9
+				}
+				i += 8
+			}
+		}
+		for _, child := range n.Content {
+			visit(child)
+		}
+	}
+	visit(&doc)
+	if last == 0 {
+		return string(data)
+	}
+	out.Write(data[last:])
+	return out.String()
 }
 
 func GetSurge(c *gin.Context) {
@@ -462,58 +708,29 @@ func GetSurge(c *gin.Context) {
 	if c.Request.Method == "HEAD" {
 		return
 	}
-	for idx, v := range sub.Nodes {
-		// 应用预处理规则到 LinkName
-		processedLinkName := utils.PreprocessNodeName(sub.NodeNamePreprocess, v.LinkName)
-		// 应用重命名规则
-		nodeLink := v.Link
-		if sub.NodeNameRule != "" {
-			newName := utils.RenameNode(sub.NodeNameRule, utils.NodeInfo{
-				Name:          v.Name,
-				LinkName:      processedLinkName,
-				LinkCountry:   v.LinkCountry,
-				Speed:         v.Speed,
-				SpeedStatus:   v.SpeedStatus,
-				DelayTime:     v.DelayTime,
-				DelayStatus:   v.DelayStatus,
-				Group:         v.Group,
-				Source:        v.Source,
-				Index:         idx + 1,
-				Protocol:      protocol.GetProtocolFromLink(v.Link),
-				Tags:          v.Tags,
-				IsBroadcast:   v.IsBroadcast,
-				IsResidential: v.IsResidential,
-				FraudScore:    v.FraudScore,
-			})
-			nodeLink = utils.RenameNodeLink(v.Link, newName)
-		}
+	// Surge 的 [Proxy] 名称同样需要全局唯一，否则代理组引用会出现歧义。
+	nodeNameMap := buildClashNodeNameMap(sub)
+	surgeURLNameCounters := make(map[int]int)
+	surgeURLUsedNames := buildUsedClientProxyNames(nodeNameMap)
+
+	for _, v := range sub.Nodes {
+		finalNodeName := nodeNameMap[v.ID]
+		// Surge 的 [Proxy] 左侧名称来自链接名称，也要复用已唯一化结果。
+		nodeLink := utils.RenameNodeLink(v.Link, finalNodeName)
+		multiLinks := splitMultiNodeLinks(v.Link)
 		switch {
 		// 如果包含多条节点
-		case strings.Contains(v.Link, ","):
-			links := strings.Split(v.Link, ",")
-			for i, link := range links {
-				if sub.NodeNameRule != "" {
-					newName := utils.RenameNode(sub.NodeNameRule, utils.NodeInfo{
-						Name:          v.Name,
-						LinkName:      processedLinkName,
-						LinkCountry:   v.LinkCountry,
-						Speed:         v.Speed,
-						SpeedStatus:   v.SpeedStatus,
-						DelayTime:     v.DelayTime,
-						DelayStatus:   v.DelayStatus,
-						Group:         v.Group,
-						Source:        v.Source,
-						Index:         idx + 1,
-						Protocol:      protocol.GetProtocolFromLink(link),
-						Tags:          v.Tags,
-						IsBroadcast:   v.IsBroadcast,
-						IsResidential: v.IsResidential,
-						FraudScore:    v.FraudScore,
-					})
-					links[i] = utils.RenameNodeLink(link, newName)
+		case len(multiLinks) > 1:
+			for i, link := range multiLinks {
+				surgeURLNameCounters[v.ID]++
+				linkName := finalNodeName
+				if surgeURLNameCounters[v.ID] > 1 {
+					// 第一条使用节点主名称，后续拆分链接在完整名称末尾追加 -2、-3 等后缀。
+					linkName = uniqueClientProxyName(finalNodeName, surgeURLUsedNames)
 				}
+				multiLinks[i] = utils.RenameNodeLink(link, linkName)
 			}
-			urls = append(urls, links...)
+			urls = append(urls, multiLinks...)
 			continue
 		//如果是订阅转换（以 http:// 或 https:// 开头，但不是HTTP/HTTPS代理节点）
 		case (strings.HasPrefix(v.Link, "http://") || strings.HasPrefix(v.Link, "https://")) && !protocol.IsHTTPLink(v.Link):

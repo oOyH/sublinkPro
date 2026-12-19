@@ -217,6 +217,7 @@ func NodeUpdadte(c *gin.Context) {
 		utils.FailWithMsg(c, err.Error())
 		return
 	}
+	storedLink := Node.Link
 	oldContentHash := Node.ContentHash
 	Node.Name = name
 
@@ -245,12 +246,16 @@ func NodeUpdadte(c *gin.Context) {
 	Node.LinkPort = identity.Port
 
 	Node.Link = link
+	if shouldResetClashExtra(storedLink, link) {
+		// 仅当实际连接参数发生变化时丢弃旧的未建模 Clash 字段，避免仅改节点名时误清空。
+		Node.ClashExtra = ""
+	}
 	Node.DialerProxyName = dialerProxyName
 	Node.Group = group
 	Node.Protocol = protocol.GetProtocolFromLink(link)
 
 	// 重新计算 ContentHash
-	proxy, proxyErr := protocol.LinkToProxy(protocol.Urls{Url: link}, protocol.OutputConfig{})
+	proxy, proxyErr := protocol.LinkToProxy(protocol.Urls{Url: link, ClashExtra: Node.ClashExtra}, protocol.OutputConfig{})
 	if proxyErr == nil {
 		contentHash := protocol.GenerateProxyContentHash(proxy)
 		if contentHash != "" {
@@ -454,10 +459,17 @@ func NodeAdd(c *gin.Context) {
 					failedCount++
 					continue
 				}
+				clashExtra, extraErr := protocol.EncodeClashExtra(proxy)
+				if extraErr != nil {
+					utils.Warn("节点【%s】未知 Clash 属性序列化失败，跳过: %v", proxy.Name, extraErr)
+					failedCount++
+					continue
+				}
 				// 创建节点并添加
 				var n models.Node
 				n.Name = proxy.Name
 				n.Link = proxyLink
+				n.ClashExtra = clashExtra
 				n.LinkName = proxy.Name
 				n.LinkHost = proxy.Server
 				n.LinkPort = strconv.Itoa(proxy.Port.Int())

@@ -452,18 +452,18 @@ func (sub *Subcription) ApplyFilters(nodes []Node) []Node {
 	}
 
 	// 4. 节点名称过滤
-	hasWhitelistRules := utils.HasActiveNodeNameFilter(sub.NodeNameWhitelist)
-	hasBlacklistRules := utils.HasActiveNodeNameFilter(sub.NodeNameBlacklist)
+	nameWhitelist, hasWhitelistRules := utils.CompileNodeNameFilter(sub.NodeNameWhitelist)
+	nameBlacklist, hasBlacklistRules := utils.CompileNodeNameFilter(sub.NodeNameBlacklist)
 
 	if hasWhitelistRules || hasBlacklistRules {
 		var filteredNodes []Node
 		for _, node := range result {
 			// 黑名单优先
-			if hasBlacklistRules && utils.MatchesNodeNameFilter(sub.NodeNameBlacklist, node.LinkName) {
+			if hasBlacklistRules && utils.MatchesNodeNameFilter(nameBlacklist, node.LinkName) {
 				continue
 			}
 			// 白名单
-			if hasWhitelistRules && !utils.MatchesNodeNameFilter(sub.NodeNameWhitelist, node.LinkName) {
+			if hasWhitelistRules && !utils.MatchesNodeNameFilter(nameWhitelist, node.LinkName) {
 				continue
 			}
 			filteredNodes = append(filteredNodes, node)
@@ -1209,26 +1209,32 @@ func (sub *Subcription) PreviewSub() (*PreviewResult, error) {
 	// 记录过滤后的节点数
 	filteredCount := len(sub.Nodes)
 
-	// 构建预览节点列表
+	// 构建预览节点列表（与 Clash/Surge 导出保持一致的唯一名称去重规则）
 	previewNodes := make([]PreviewNode, 0, filteredCount)
+	usedNames := make(map[string]int, filteredCount)
 
 	for idx, node := range sub.Nodes {
 		// 应用预处理规则到 LinkName
 		processedLinkName := utils.PreprocessNodeName(sub.NodeNamePreprocess, node.LinkName)
 
 		// 计算预览名称
-		previewName := node.Name
-		previewLink := node.Link
-
+		previewName := node.LinkName
+		if previewName == "" {
+			previewName = node.Name
+		}
 		if sub.NodeNameRule != "" {
 			previewName = utils.RenameNode(sub.NodeNameRule, BuildNodeRenameInfo(node, processedLinkName, utils.GetProtocolFromLink(node.Link), idx+1))
-			previewLink = utils.RenameNodeLink(node.Link, previewName)
+		}
+		uniqueName := utils.UniqueClientProxyName(previewName, usedNames)
+		previewLink := node.Link
+		if sub.NodeNameRule != "" || uniqueName != node.LinkName {
+			previewLink = utils.RenameNodeLink(node.Link, uniqueName)
 		}
 
 		previewNodes = append(previewNodes, PreviewNode{
 			Node:         node,
 			OriginalName: node.LinkName,
-			PreviewName:  previewName,
+			PreviewName:  uniqueName,
 			PreviewLink:  previewLink,
 			Protocol:     utils.GetProtocolFromLink(node.Link),
 			CountryFlag:  utils.ISOToFlag(node.LinkCountry),

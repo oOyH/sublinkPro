@@ -486,7 +486,8 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
         自动识别: `${getServerUrl()}/c/?token=${detailShare.token}`,
         Clash: `${getServerUrl()}/c/?token=${detailShare.token}&client=clash`,
         Surge: `${getServerUrl()}/c/?token=${detailShare.token}&client=surge`,
-        V2ray: `${getServerUrl()}/c/?token=${detailShare.token}&client=v2ray`
+        V2ray: `${getServerUrl()}/c/?token=${detailShare.token}&client=v2ray`,
+        '纯文本 URI': `${getServerUrl()}/c/?token=${detailShare.token}&client=uri`
       }
     : {};
 

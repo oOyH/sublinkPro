@@ -195,22 +195,30 @@ export function getNodeActionButtonSx(theme, tokens, accentColor, options = {}) 
     textTransform: 'none',
     fontWeight: 600,
     whiteSpace: 'nowrap',
-    boxShadow: 'none',
+    boxShadow: isSolid ? `0 6px 14px ${withAlpha(accentColor, tokens.isDark ? 0.24 : 0.16)}` : 'none',
     color: isSolid ? theme.palette.common.white : accentColor,
     backgroundColor: isSolid ? accentColor : withAlpha(accentColor, tokens.isDark ? 0.14 : 0.06),
     border: '1px solid',
     borderColor: withAlpha(accentColor, tokens.isDark ? 0.28 : 0.16),
+    transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease',
     '&:hover': {
       backgroundColor: isSolid ? accentColor : withAlpha(accentColor, tokens.isDark ? 0.2 : 0.1),
-      borderColor: withAlpha(accentColor, tokens.isDark ? 0.38 : 0.22),
-      boxShadow: 'none'
+      borderColor: withAlpha(accentColor, tokens.isDark ? 0.42 : 0.26),
+      boxShadow: isSolid
+        ? `0 10px 20px ${withAlpha(accentColor, tokens.isDark ? 0.32 : 0.22)}`
+        : `0 4px 12px ${withAlpha(accentColor, tokens.isDark ? 0.16 : 0.08)}`,
+      transform: 'translateY(-1px)'
+    },
+    '&:active:not(.Mui-disabled)': {
+      transform: 'translateY(0) scale(0.97)'
     },
     '&.Mui-disabled': {
       color: tokens.palette.action.disabled,
       borderColor: withAlpha(tokens.palette.action.disabledBackground, tokens.isDark ? 0.68 : 1),
       backgroundColor: tokens.isDark
         ? withAlpha(tokens.palette.action.disabledBackground, 0.42)
-        : withAlpha(tokens.palette.action.disabledBackground, 0.92)
+        : withAlpha(tokens.palette.action.disabledBackground, 0.92),
+      boxShadow: 'none'
     }
   };
 }
@@ -224,13 +232,18 @@ export function getNodeIconButtonSx(theme, tokens, accentColor = tokens.palette.
     borderColor: selected ? withAlpha(accentColor, tokens.isDark ? 0.34 : 0.2) : tokens.subtleBorder,
     backgroundColor: selected ? withAlpha(accentColor, tokens.isDark ? 0.18 : 0.08) : tokens.fieldSurface,
     boxShadow: tokens.insetHighlight,
+    transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease, background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease',
     '&:hover': {
       color: accentColor,
       backgroundColor: withAlpha(accentColor, tokens.isDark ? 0.16 : 0.08),
       borderColor: withAlpha(accentColor, tokens.isDark ? 0.38 : 0.24),
       boxShadow: tokens.isDark
         ? `0 8px 16px ${withAlpha(theme.palette.common.black, 0.18)}, inset 0 1px 0 ${withAlpha(theme.palette.common.white, 0.05)}`
-        : `0 6px 14px ${withAlpha(theme.palette.common.black, 0.08)}`
+        : `0 6px 14px ${withAlpha(theme.palette.common.black, 0.08)}`,
+      transform: 'translateY(-1px)'
+    },
+    '&:active:not(.Mui-disabled)': {
+      transform: 'translateY(0) scale(0.95)'
     }
   };
 }

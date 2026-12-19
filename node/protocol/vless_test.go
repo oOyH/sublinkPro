@@ -495,15 +495,15 @@ func TestConvertProxyToVlessXHTTPPreservesEmptyRealityKeyAndReuseSettings(t *tes
 	if err := json.Unmarshal([]byte(vless.Query.Extra), &rawExtra); err != nil {
 		t.Fatalf("extra 解析失败: %v", err)
 	}
-	reuseSettings, ok := rawExtra["reuseSettings"].(map[string]interface{})
+	reuseSettings, ok := rawExtra["xmux"].(map[string]interface{})
 	if !ok {
-		t.Fatal("extra.reuseSettings 不应为空")
+		t.Fatal("extra.xmux 不应为空")
 	}
 	if _, exists := reuseSettings["maxConcurrency"]; !exists {
-		t.Fatal("extra.reuseSettings.maxConcurrency 应保留")
+		t.Fatal("extra.xmux.maxConcurrency 应保留")
 	}
 	assertEqualString(t, "ExtraUplinkHTTPMethod", "PUT", rawExtra["uplinkHTTPMethod"].(string))
-	assertEqualString(t, "ExtraSessionPlacement", "path", rawExtra["sessionPlacement"].(string))
+	assertEqualString(t, "ExtraSessionPlacement", "path", rawExtra["sessionIDPlacement"].(string))
 	assertEqualString(t, "ExtraSeqKey", "x-seq", rawExtra["seqKey"].(string))
 	assertEqualBool(t, "ExtraXPaddingObfsMode", true, rawExtra["xPaddingObfsMode"].(bool))
 
@@ -523,12 +523,12 @@ func TestConvertProxyToVlessXHTTPPreservesEmptyRealityKeyAndReuseSettings(t *tes
 		t.Fatal("extra.downloadSettings.realityOpts.publicKey 应保留为空字符串")
 	}
 	assertEqualString(t, "ExtraDownloadRealityPublicKey", "", publicKey.(string))
-	downloadReuseSettings, ok := downloadSettings["reuseSettings"].(map[string]interface{})
+	downloadReuseSettings, ok := downloadSettings["xmux"].(map[string]interface{})
 	if !ok {
-		t.Fatal("extra.downloadSettings.reuseSettings 不应为空")
+		t.Fatal("extra.downloadSettings.xmux 不应为空")
 	}
 	if _, exists := downloadReuseSettings["hMaxReusableSecs"]; !exists {
-		t.Fatal("extra.downloadSettings.reuseSettings.hMaxReusableSecs 应保留")
+		t.Fatal("extra.downloadSettings.xmux.hMaxReusableSecs 应保留")
 	}
 
 	normalizedExtra := parseVLESSXHTTPExtra(vless.Query.Extra)

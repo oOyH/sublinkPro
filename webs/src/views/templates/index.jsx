@@ -254,6 +254,7 @@ export default function TemplateList() {
 
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [isEdit, setIsEdit] = useState(false);
   const [currentTemplate, setCurrentTemplate] = useState(null);
@@ -657,12 +658,14 @@ export default function TemplateList() {
   };
 
   const handleSubmit = async () => {
+    if (saving) return;
     try {
       if (templateEditorMode === 'diff') {
         showMessage('当前处于 AI 对比模式，请先返回编辑模式后再保存', 'warning');
         return;
       }
 
+      setSaving(true);
       if (isEdit) {
         await updateTemplate({
           oldname: currentTemplate.file,
@@ -674,7 +677,7 @@ export default function TemplateList() {
           proxyLink: proxyLink,
           enableIncludeAll: formData.enableIncludeAll
         });
-        showMessage('更新成功');
+        showMessage('模板已更新并同步缓存');
       } else {
         await addTemplate({
           filename: formData.filename,
@@ -685,7 +688,7 @@ export default function TemplateList() {
           proxyLink: proxyLink,
           enableIncludeAll: formData.enableIncludeAll
         });
-        showMessage('添加成功');
+        showMessage('模板已创建');
       }
       setEditorFullscreen(false);
       setDialogOpen(false);
@@ -694,6 +697,8 @@ export default function TemplateList() {
     } catch (error) {
       console.log(error);
       showMessage(error.message || (isEdit ? '更新失败' : '添加失败'), 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -1454,22 +1459,41 @@ export default function TemplateList() {
           }
         >
           <Stack spacing={0.5}>
-            <Typography variant="h4">{isEdit ? '编辑模板' : '添加模板'}</Typography>
-            {editorFullscreen && (
-              <Typography variant="body2" color="textSecondary">
-                全屏模式同样使用编辑 / 对比双模式，避免额外的 AI 侧边工作区。
-              </Typography>
-            )}
+            <Typography variant="h4">{isEdit ? '编辑模板' : '新建模板'}</Typography>
+            <Typography variant="caption" color="textSecondary">
+              {editorFullscreen
+                ? '全屏模式下支持编辑 / AI 对比双模式，保存时自动保留 YAML 注释、字段顺序与原始换行格式'
+                : '保存时自动保留 YAML 注释、字段顺序、行内列表与 LF 换行格式'}
+            </Typography>
           </Stack>
           {editorFullscreen && (
             <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap justifyContent="flex-end">
-              <Button size="small" onClick={handleCloseDialog}>
+              <Button size="small" disabled={saving} onClick={handleCloseDialog} sx={{ borderRadius: 2 }}>
                 取消
               </Button>
-              <Button variant="contained" size="small" disabled={templateEditorMode === 'diff'} onClick={handleSubmit}>
-                保存
+              <Button
+                variant="contained"
+                size="small"
+                disabled={templateEditorMode === 'diff' || saving}
+                startIcon={saving ? <CircularProgress size={14} color="inherit" /> : null}
+                onClick={handleSubmit}
+                sx={{
+                  borderRadius: 2,
+                  fontWeight: 600,
+                  transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease',
+                  '&:hover:not(.Mui-disabled)': { transform: 'translateY(-1px)' },
+                  '&:active:not(.Mui-disabled)': { transform: 'translateY(0) scale(0.97)' }
+                }}
+              >
+                {saving ? '保存中…' : isEdit ? '保存修改' : '创建模板'}
               </Button>
-              <Button variant="outlined" size="small" startIcon={<FullscreenExitIcon />} onClick={() => setEditorFullscreen(false)}>
+              <Button
+                variant="outlined"
+                size="small"
+                startIcon={<FullscreenExitIcon />}
+                onClick={() => setEditorFullscreen(false)}
+                sx={{ borderRadius: 2 }}
+              >
                 退出全屏
               </Button>
             </Stack>
@@ -1884,10 +1908,25 @@ export default function TemplateList() {
           </Stack>
         </DialogContent>
         {!editorFullscreen && (
-          <DialogActions>
-            <Button onClick={handleCloseDialog}>取消</Button>
-            <Button variant="contained" disabled={templateEditorMode === 'diff'} onClick={handleSubmit}>
-              确定
+          <DialogActions sx={{ px: 3, py: 1.75, gap: 1 }}>
+            <Button disabled={saving} onClick={handleCloseDialog} sx={{ borderRadius: 2 }}>
+              取消
+            </Button>
+            <Button
+              variant="contained"
+              disabled={templateEditorMode === 'diff' || saving}
+              startIcon={saving ? <CircularProgress size={16} color="inherit" /> : null}
+              onClick={handleSubmit}
+              sx={{
+                borderRadius: 2,
+                px: 2.5,
+                fontWeight: 600,
+                transition: 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease',
+                '&:hover:not(.Mui-disabled)': { transform: 'translateY(-1px)' },
+                '&:active:not(.Mui-disabled)': { transform: 'translateY(0) scale(0.97)' }
+              }}
+            >
+              {saving ? '保存中…' : isEdit ? '保存修改' : '创建模板'}
             </Button>
           </DialogActions>
         )}

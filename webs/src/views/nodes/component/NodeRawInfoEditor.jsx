@@ -13,13 +13,13 @@ import CircularProgress from '@mui/material/CircularProgress';
 import Divider from '@mui/material/Divider';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
+import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
 import Switch from '@mui/material/Switch';
 import InputAdornment from '@mui/material/InputAdornment';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import Chip from '@mui/material/Chip';
-import Tooltip from '@mui/material/Tooltip';
 import Alert from '@mui/material/Alert';
 
 // icons
@@ -33,12 +33,13 @@ import SettingsIcon from '@mui/icons-material/Settings';
 import SecurityIcon from '@mui/icons-material/Security';
 import NetworkCheckIcon from '@mui/icons-material/NetworkCheck';
 import VpnKeyIcon from '@mui/icons-material/VpnKey';
+import FilterListIcon from '@mui/icons-material/FilterList';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
 // api
 import { parseNodeLink, updateNodeRawInfo } from '../../../api/nodes';
 import { buildFieldMetaMap, getFieldGroupKey } from '../../../utils/protocolPresentation';
-import { getNodeColorChipSx, getNodeFieldControlSx, getNodeThemeTokens } from '../nodeTheme';
+import { getNodeActionButtonSx, getNodeColorChipSx, getNodeFieldControlSx, getNodeThemeTokens } from '../nodeTheme';
 
 /**
  * 字段分组配置
@@ -59,7 +60,26 @@ const FIELD_GROUPS = {
   transport: {
     label: '传输配置',
     icon: <NetworkCheckIcon fontSize="small" />,
-    keywords: ['Net', 'Type', 'Path', 'Encryption', 'Cipher', 'Method', 'Obfs', 'Protocol', 'Flow', 'Mode', 'ServiceName', 'HeaderType']
+    keywords: [
+      'Net',
+      'Type',
+      'Path',
+      'Encryption',
+      'Cipher',
+      'Method',
+      'Obfs',
+      'Obfsparam',
+      'Protocol',
+      'Protoparam',
+      'Flow',
+      'Mode',
+      'ServiceName',
+      'HeaderType',
+      'Headers',
+      'Extra',
+      'MPort',
+      'HopInterval'
+    ]
   },
   tls: {
     label: 'TLS/安全',
@@ -68,10 +88,15 @@ const FIELD_GROUPS = {
       'Tls',
       'Security',
       'Sni',
+      'Ech',
       'Alpn',
       'Fp',
+      'Fingerprint',
       'Pbk',
       'Sid',
+      'SpiderX',
+      'Mldsa65Verify',
+      'SupportX25519MLKEM768',
       'Peer',
       'Insecure',
       'SkipCertVerify',
@@ -146,26 +171,43 @@ const FieldInput = ({ fieldName, fieldMeta, value, onChange, disabled, fieldSx }
   }
 
   if (Array.isArray(fieldMeta?.options) && fieldMeta.options.length > 0) {
+    const normalizedValue = value === null || value === undefined ? '' : String(value);
+    const hasCustomValue = normalizedValue !== '' && !fieldMeta.options.includes(normalizedValue);
     return (
       <TextField
         label={label}
-        value={value ?? ''}
+        value={normalizedValue}
         onChange={(e) => onChange(fieldName, e.target.value)}
         disabled={disabled}
         size="small"
         fullWidth
         variant="outlined"
         select
-        SelectProps={{ native: true }}
+        SelectProps={{
+          displayEmpty: true,
+          MenuProps: {
+            PaperProps: {
+              sx: {
+                borderRadius: 2,
+                mt: 0.5
+              }
+            }
+          }
+        }}
         InputLabelProps={{ shrink: true }}
         helperText={helperText}
         sx={fieldSx}
       >
-        <option value="">请选择</option>
+        <MenuItem value="">
+          <Typography component="span" variant="body2" color="text.secondary">
+            默认 / 未设置
+          </Typography>
+        </MenuItem>
+        {hasCustomValue && <MenuItem value={normalizedValue}>{normalizedValue}</MenuItem>}
         {fieldMeta.options.map((option) => (
-          <option key={option} value={option}>
+          <MenuItem key={option} value={option}>
             {option}
-          </option>
+          </MenuItem>
         ))}
       </TextField>
     );
@@ -225,6 +267,7 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editMode, setEditMode] = useState(false);
+  const [showConfiguredOnly, setShowConfiguredOnly] = useState(true);
   const [parsedInfo, setParsedInfo] = useState(null);
   const [editedFields, setEditedFields] = useState({});
   const [error, setError] = useState(null);
@@ -242,6 +285,16 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
     return buildFieldMetaMap(currentProtocolMeta.fields);
   }, [currentProtocolMeta]);
 
+  // 统计未保存修改数量
+  const dirtyCount = useMemo(() => {
+    const original = parsedInfo?.fields || {};
+    return Object.keys(editedFields).reduce((count, key) => {
+      const prev = original[key] ?? '';
+      const curr = editedFields[key] ?? '';
+      return String(prev) !== String(curr) ? count + 1 : count;
+    }, 0);
+  }, [parsedInfo, editedFields]);
+
   // 解析节点链接
   useEffect(() => {
     if (!node?.Link) {
@@ -256,7 +309,7 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
         if (res.data) {
           setParsedInfo(res.data);
           setEditedFields(res.data.fields || {});
-          setExpandedGroups(['basic']);
+          setEditMode(false);
         }
       })
       .catch((err) => {
@@ -266,20 +319,32 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
       .finally(() => setLoading(false));
   }, [node?.Link]);
 
+  // 仅在新节点解析完成后初始化默认展开分组，避免用户输入时反复重置手风琴展开状态
   useEffect(() => {
-    if (!editedFields || Object.keys(editedFields).length === 0) {
+    const initialFields = parsedInfo?.fields;
+    if (!initialFields || Object.keys(initialFields).length === 0) {
       return;
     }
 
     const autoExpanded = ['basic'];
-    Object.keys(editedFields).forEach((fieldName) => {
+    Object.keys(initialFields).forEach((fieldName) => {
       const groupKey = getFieldGroupKey(fieldName, fieldMetaMap[fieldName]);
       if (groupKey !== 'advanced' && !autoExpanded.includes(groupKey)) {
         autoExpanded.push(groupKey);
       }
     });
     setExpandedGroups(autoExpanded);
-  }, [editedFields, fieldMetaMap]);
+  }, [parsedInfo, fieldMetaMap]);
+
+  const isFieldConfigured = (val) => {
+    if (val === undefined || val === null || val === '') return false;
+    if (Array.isArray(val)) return val.length > 0;
+    return true;
+  };
+
+  const configuredFieldCount = useMemo(() => {
+    return Object.values(editedFields).filter(isFieldConfigured).length;
+  }, [editedFields]);
 
   // 按分组组织字段
   const groupedFields = useMemo(() => {
@@ -295,6 +360,9 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
     };
 
     Object.keys(editedFields).forEach((fieldName) => {
+      if (showConfiguredOnly && !editMode && !isFieldConfigured(editedFields[fieldName])) {
+        return;
+      }
       const group = getFieldGroupKey(fieldName, fieldMetaMap[fieldName]);
       const targetGroup = groups[group] ? group : 'other';
       groups[targetGroup].push(fieldName);
@@ -308,7 +376,7 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
     });
 
     return groups;
-  }, [editedFields, fieldMetaMap]);
+  }, [editedFields, fieldMetaMap, showConfiguredOnly, editMode]);
 
   // 处理字段值变更
   const handleFieldChange = (fieldName, value) => {
@@ -373,116 +441,169 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
 
   return (
     <Box>
-      {/* 头部：协议类型和编辑按钮 */}
-      <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
-        <Stack direction="row" alignItems="center" spacing={1}>
+      {/* 头部：协议类型、筛选切换与编辑按钮 */}
+      <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" useFlexGap spacing={1} sx={{ mb: 2 }}>
+        <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
           <Chip
             label={currentProtocolMeta?.label || parsedInfo.protocol}
             size="small"
             sx={getNodeColorChipSx(theme, tokens, currentProtocolMeta?.color || theme.palette.primary.main)}
           />
           <Typography variant="caption" color="text.secondary">
-            {Object.keys(editedFields).length} 个字段
+            已配置 {configuredFieldCount} / {Object.keys(editedFields).length} 项
           </Typography>
+          {dirtyCount > 0 && (
+            <Chip
+              label={`${dirtyCount} 项未保存`}
+              size="small"
+              sx={getNodeColorChipSx(theme, tokens, theme.palette.warning.main)}
+            />
+          )}
         </Stack>
 
-        <Tooltip title={editMode ? '查看模式' : '编辑模式'}>
-          <IconButton
+        <Stack direction="row" alignItems="center" spacing={0.75}>
+          {!editMode && (
+            <Button
+              size="small"
+              variant="text"
+              startIcon={<FilterListIcon sx={{ fontSize: 16 }} />}
+              onClick={() => setShowConfiguredOnly((prev) => !prev)}
+              sx={{
+                ...getNodeActionButtonSx(theme, tokens, showConfiguredOnly ? theme.palette.info.main : theme.palette.text.secondary),
+                minHeight: 30,
+                px: 1.25,
+                fontSize: '0.75rem'
+              }}
+            >
+              {showConfiguredOnly ? '仅看已配置' : '显示全部'}
+            </Button>
+          )}
+          <Button
             size="small"
-            onClick={() => setEditMode(!editMode)}
+            variant={editMode ? 'contained' : 'outlined'}
+            startIcon={editMode ? <VisibilityIcon sx={{ fontSize: 16 }} /> : <EditIcon sx={{ fontSize: 16 }} />}
+            onClick={() => setEditMode((prev) => !prev)}
             sx={{
-              bgcolor: editMode ? tokens.hoverSurface : 'transparent',
-              color: editMode ? 'primary.main' : 'text.secondary'
+              ...getNodeActionButtonSx(theme, tokens, theme.palette.primary.main, { variant: editMode ? 'solid' : 'soft' }),
+              minHeight: 30,
+              px: 1.5,
+              fontSize: '0.78rem'
             }}
           >
-            {editMode ? <VisibilityIcon fontSize="small" /> : <EditIcon fontSize="small" />}
-          </IconButton>
-        </Tooltip>
+            {editMode ? '预览模式' : dirtyCount > 0 ? '继续编辑' : '编辑参数'}
+          </Button>
+        </Stack>
       </Stack>
 
       {/* 字段分组展示 */}
-      {Object.entries(groupedFields).map(([groupKey, fields]) => {
-        const groupConfig = FIELD_GROUPS[groupKey] || { label: '其他配置', icon: <SettingsIcon fontSize="small" /> };
-
-        return (
-          <Accordion
-            key={groupKey}
-            expanded={expandedGroups.includes(groupKey)}
-            onChange={() => handleGroupToggle(groupKey)}
-            disableGutters
-            elevation={0}
-            sx={{
-              bgcolor: tokens.nestedPanelSurface,
-              '&:before': { display: 'none' },
-              border: '1px solid',
-              borderColor: tokens.softBorder,
-              borderRadius: 2,
-              mb: 1,
-              overflow: 'hidden'
-            }}
+      {Object.keys(groupedFields).length === 0 ? (
+        <Box
+          sx={{
+            py: 3,
+            px: 2,
+            textAlign: 'center',
+            borderRadius: 2,
+            border: '1px dashed',
+            borderColor: tokens.softBorder,
+            bgcolor: tokens.nestedPanelSurface
+          }}
+        >
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+            当前筛选条件下暂无已配置参数
+          </Typography>
+          <Button
+            size="small"
+            variant="outlined"
+            onClick={() => setShowConfiguredOnly(false)}
+            sx={getNodeActionButtonSx(theme, tokens, theme.palette.primary.main)}
           >
-            <AccordionSummary
-              expandIcon={<ExpandMoreIcon />}
+            查看全部参数
+          </Button>
+        </Box>
+      ) : (
+        Object.entries(groupedFields).map(([groupKey, fields]) => {
+          const groupConfig = FIELD_GROUPS[groupKey] || { label: '其他配置', icon: <SettingsIcon fontSize="small" /> };
+
+          return (
+            <Accordion
+              key={groupKey}
+              expanded={expandedGroups.includes(groupKey)}
+              onChange={() => handleGroupToggle(groupKey)}
+              disableGutters
+              elevation={0}
               sx={{
-                minHeight: 52,
-                bgcolor: tokens.toolbarSurface,
-                '&.Mui-expanded': {
-                  minHeight: 52
-                },
-                '& .MuiAccordionSummary-content, & .MuiAccordionSummary-content.Mui-expanded': {
-                  my: 1.25,
-                  alignItems: 'center'
-                }
+                bgcolor: tokens.nestedPanelSurface,
+                '&:before': { display: 'none' },
+                border: '1px solid',
+                borderColor: tokens.softBorder,
+                borderRadius: 2,
+                mb: 1,
+                overflow: 'hidden'
               }}
             >
-              <Stack direction="row" alignItems="center" spacing={1}>
-                {groupConfig.icon}
-                <Typography variant="subtitle2" fontWeight={600}>
-                  {groupConfig.label}
-                </Typography>
-                <Chip
-                  label={fields.length}
-                  size="small"
-                  sx={{
-                    height: 20,
-                    fontSize: 11,
-                    bgcolor: tokens.fieldSurface,
-                    color: tokens.primaryText,
-                    border: '1px solid',
-                    borderColor: tokens.subtleBorder
-                  }}
-                />
-              </Stack>
-            </AccordionSummary>
-            <AccordionDetails sx={{ pt: 2.75, pb: 1.5 }}>
-              <Stack
-                spacing={isMobile ? 2 : 1.5}
+              <AccordionSummary
+                expandIcon={<ExpandMoreIcon />}
                 sx={{
-                  '& > :first-of-type': {
-                    mt: 0.5
+                  minHeight: 52,
+                  bgcolor: tokens.toolbarSurface,
+                  '&.Mui-expanded': {
+                    minHeight: 52
+                  },
+                  '& .MuiAccordionSummary-content, & .MuiAccordionSummary-content.Mui-expanded': {
+                    my: 1.25,
+                    alignItems: 'center'
                   }
                 }}
               >
-                {fields.map((fieldName) => (
-                  <Box key={fieldName}>
-                    <FieldInput
-                      fieldName={fieldName}
-                      fieldMeta={fieldMetaMap[fieldName]}
-                      value={editedFields[fieldName]}
-                      onChange={handleFieldChange}
-                      disabled={!editMode}
-                      fieldSx={fieldControlSx}
-                    />
-                  </Box>
-                ))}
-              </Stack>
-            </AccordionDetails>
-          </Accordion>
-        );
-      })}
+                <Stack direction="row" alignItems="center" spacing={1}>
+                  {groupConfig.icon}
+                  <Typography variant="subtitle2" fontWeight={600}>
+                    {groupConfig.label}
+                  </Typography>
+                  <Chip
+                    label={fields.length}
+                    size="small"
+                    sx={{
+                      height: 20,
+                      fontSize: 11,
+                      bgcolor: tokens.fieldSurface,
+                      color: tokens.primaryText,
+                      border: '1px solid',
+                      borderColor: tokens.subtleBorder
+                    }}
+                  />
+                </Stack>
+              </AccordionSummary>
+              <AccordionDetails sx={{ pt: 2.75, pb: 1.5 }}>
+                <Stack
+                  spacing={isMobile ? 2 : 1.5}
+                  sx={{
+                    '& > :first-of-type': {
+                      mt: 0.5
+                    }
+                  }}
+                >
+                  {fields.map((fieldName) => (
+                    <Box key={fieldName}>
+                      <FieldInput
+                        fieldName={fieldName}
+                        fieldMeta={fieldMetaMap[fieldName]}
+                        value={editedFields[fieldName]}
+                        onChange={handleFieldChange}
+                        disabled={!editMode}
+                        fieldSx={fieldControlSx}
+                      />
+                    </Box>
+                  ))}
+                </Stack>
+              </AccordionDetails>
+            </Accordion>
+          );
+        })
+      )}
 
-      {/* 编辑模式下的操作按钮 */}
-      {editMode && (
+      {/* 底部操作栏：编辑模式或存在未保存草稿时均可见 */}
+      {(editMode || dirtyCount > 0) && (
         <>
           <Divider sx={{ my: 2 }} />
           <Stack direction="row" spacing={1} justifyContent="flex-end">
@@ -490,19 +611,21 @@ export default function NodeRawInfoEditor({ node, protocolMeta, onUpdate, showMe
               variant="outlined"
               startIcon={<RestoreIcon />}
               onClick={handleReset}
-              disabled={saving}
+              disabled={saving || dirtyCount === 0}
               size={isMobile ? 'medium' : 'small'}
+              sx={getNodeActionButtonSx(theme, tokens, theme.palette.text.secondary)}
             >
-              重置
+              放弃修改
             </Button>
             <Button
               variant="contained"
               startIcon={saving ? <CircularProgress size={16} color="inherit" /> : <SaveIcon />}
               onClick={handleSave}
-              disabled={saving}
+              disabled={saving || dirtyCount === 0}
               size={isMobile ? 'medium' : 'small'}
+              sx={getNodeActionButtonSx(theme, tokens, theme.palette.primary.main, { variant: 'solid' })}
             >
-              保存
+              {saving ? '保存中…' : dirtyCount > 0 ? `保存参数 (${dirtyCount})` : '保存参数'}
             </Button>
           </Stack>
         </>

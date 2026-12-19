@@ -297,15 +297,28 @@ MustRegisterProtocol(newProxyProtocolSpec(...))
 - `extra` 当前已支持的字段：
   - `headers` → `xhttp-opts.headers`
   - `noGRPCHeader` → `xhttp-opts.no-grpc-header`
-  - `xPaddingBytes` → `xhttp-opts.x-padding-bytes`
+  - `xPadding*` → `xhttp-opts.x-padding-*`
+  - `uplink*` → `xhttp-opts.uplink-*`
+  - `sessionID*` / `session*` → `xhttp-opts.session-*`
+  - `seq*` → `xhttp-opts.seq-*`
+  - `sc*` → `xhttp-opts.sc-*`
+  - `xmux` / `reuseSettings` → `xhttp-opts.reuse-settings`
   - `downloadSettings` → `xhttp-opts.download-settings`
 - `downloadSettings` 中当前已支持的常见子字段包括：
-  - `path`、`host`、`headers`、`server`、`port`、`tls`、`alpn`
-  - `skipCertVerify` → `skip-cert-verify`
+  - `path`、`host`、`headers`、`server`、`port`、`tls`、`alpn`、`fingerprint`、`certificate`、`servername`
+  - `reuseSettings` → `reuse-settings`（含并发、连接复用等子字段）
+  - `shadowTLSOpts` / `restlsOpts` / `jlsOpts` → `shadow-tls-opts` / `restls-opts` / `jls-opts`
+  - `skipCertVerify` → `skip-cert-verify`、`nameCertVerify` → `name-cert-verify`
   - `clientFingerprint` → `client-fingerprint`
   - `privateKey` → `private-key`
   - `realityOpts` → `reality-opts`
   - `echOpts` → `ech-opts`
+- `XHTTP` 支持列表中的字段从 URL `extra` 到 Clash `xhttp-opts` 及反向转换保持一致；未在映射表中的字段不会写入 Clash 输出。
+- `downloadSettings.realityOpts` 已做双向字段映射：
+  - `publicKey` ↔ `public-key`、`shortId` ↔ `short-id`、`spiderX` ↔ `spider-x`
+  - `supportX25519MLKEM768` ↔ `support-x25519mlkem768`
+  - `mldsa65Verify` ↔ `mldsa65-verify`
+  - 未识别的扩展字段原样保留，不再被白名单丢弃
 
 实现时需要注意：
 
@@ -554,3 +567,12 @@ type UnlockChecker interface {
 3. 修改配置语义时同步更新文档
 4. 前端命令、生产构建流程优先以 `webs/package.json`、CI、Dockerfile 为准
 5. 不要在文档中发明仓库里不存在的命令
+
+---
+
+## 资源生命周期
+
+- `utils.NewHTTPClientWithAdapter` 创建的临时 HTTP 客户端拥有独立连接池。所有返回路径都应先关闭响应体，再调用 `utils.CloseHTTPClient`。
+- `NewHTTPClientWithAdapter` 仅借用 adapter。创建者应在所有依赖客户端结束后关闭 adapter；接收已有 adapter 的辅助函数必须保证其后续仍可使用。`CreateProxyHTTPClient` 拥有自己创建的 adapter，`CloseHTTPClient` 会一并释放独立连接池和该 adapter。
+- 订阅下载、用量获取、GeoIP、测速、落地 IP、质量与解锁检测等临时客户端在请求结束后关闭连接池；测速和延迟测试创建的临时 adapter 也会在函数返回时关闭。
+- Telegram 轮询等长期客户端在停止时释放资源：先取消请求，再释放连接池及其拥有的 adapter；临时 Telegram 测试客户端同样必须停止。

@@ -98,7 +98,9 @@ func IsPostgres() bool {
 
 func defaultSQLiteDSN(dbPath string) string {
 	dbFile := filepath.Join(dbPath, defaultSQLiteFilename)
-	return "sqlite://" + dbFile
+	return mergeQueryParams("sqlite://"+dbFile, map[string]string{
+		"_pragma": "journal_mode(WAL)",
+	})
 }
 
 func openDatabase(rawDSN string, gormConfig *gorm.Config) (*gorm.DB, *dbConnectionInfo, error) {
@@ -167,7 +169,6 @@ func buildSQLiteConnectionInfo(rawDSN string) (*dbConnectionInfo, error) {
 	}
 	driverDSN = mergeQueryParams(driverDSN, map[string]string{
 		"_busy_timeout": "5000",
-		"_journal_mode": "WAL",
 		"_synchronous":  "NORMAL",
 		"_cache_size":   "-64000",
 		"_foreign_keys": "ON",

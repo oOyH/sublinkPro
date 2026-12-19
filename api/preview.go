@@ -111,8 +111,9 @@ func previewSavedSubscription(subID int) (*models.PreviewResult, error) {
 	// 计算用量信息
 	upload, download, total, expire := sub.CalculateUsageInfo()
 
-	// 构建预览节点列表
+	// 构建预览节点列表（与 Clash/Surge 导出保持一致的唯一名称去重规则）
 	previewNodes := make([]models.PreviewNode, 0, filteredCount)
+	usedNames := make(map[string]int, filteredCount)
 
 	for idx, node := range sub.Nodes {
 		// 应用预处理规则到 LinkName
@@ -120,17 +121,19 @@ func previewSavedSubscription(subID int) (*models.PreviewResult, error) {
 
 		// 计算预览名称
 		previewName := node.LinkName
-		previewLink := node.Link
-
 		if sub.NodeNameRule != "" {
 			previewName = utils.RenameNode(sub.NodeNameRule, models.BuildNodeRenameInfo(node, processedLinkName, utils.GetProtocolFromLink(node.Link), idx+1))
-			previewLink = utils.RenameNodeLink(node.Link, previewName)
+		}
+		uniqueName := utils.UniqueClientProxyName(previewName, usedNames)
+		previewLink := node.Link
+		if sub.NodeNameRule != "" || uniqueName != node.LinkName {
+			previewLink = utils.RenameNodeLink(node.Link, uniqueName)
 		}
 
 		previewNodes = append(previewNodes, models.PreviewNode{
 			Node:         node,
 			OriginalName: node.LinkName,
-			PreviewName:  previewName,
+			PreviewName:  uniqueName,
 			PreviewLink:  previewLink,
 			Protocol:     utils.GetProtocolFromLink(node.Link),
 			CountryFlag:  utils.ISOToFlag(node.LinkCountry),

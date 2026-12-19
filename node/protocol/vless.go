@@ -3,7 +3,9 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sublink/utils"
@@ -20,19 +22,25 @@ func init() {
 		FieldMeta{Name: "Query.Flow", Label: "Flow", Type: "string", Group: "auth", Advanced: true},
 		FieldMeta{Name: "Query.Security", Label: "安全类型", Type: "string", Group: "tls", Options: []string{"none", "tls", "reality"}},
 		FieldMeta{Name: "Query.Sni", Label: "SNI", Type: "string", Group: "tls", Placeholder: "server.example.com"},
+		FieldMeta{Name: "Query.Ech", Label: "ECH", Type: "string", Group: "tls", Advanced: true, Placeholder: "example.com+https://1.1.1.1/dns-query"},
 		FieldMeta{Name: "Query.Alpn", Label: "ALPN", Type: "string", Group: "tls", Multiline: true, Advanced: true},
 		FieldMeta{Name: "Query.Fp", Label: "指纹", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.Fingerprint", Label: "证书指纹", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "Query.Sid", Label: "Short ID", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.SupportX25519MLKEM768", Label: "Support X25519MLKEM768", Type: "string", Group: "tls", Advanced: true, Options: []string{"true", "false"}},
 		FieldMeta{Name: "Query.Pbk", Label: "Public Key", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.SpiderX", Label: "SpiderX", Type: "string", Group: "tls", Advanced: true},
+		FieldMeta{Name: "Query.Mldsa65Verify", Label: "ML-DSA-65 Verify", Type: "string", Group: "tls", Advanced: true, Multiline: true},
 		FieldMeta{Name: "Query.AllowInsecure", Label: "跳过证书校验", Type: "int", Group: "tls", Advanced: true, Options: []string{"0", "1"}},
 		FieldMeta{Name: "Query.Type", Label: "Network", Type: "string", Group: "transport", Options: []string{"tcp", "ws", "grpc", "http", "h2", "xhttp", "quic"}},
 		FieldMeta{Name: "Query.Path", Label: "路径", Type: "string", Group: "transport", Placeholder: "/ws"},
 		FieldMeta{Name: "Query.Host", Label: "Host", Type: "string", Group: "transport", Placeholder: "cdn.example.com"},
+		FieldMeta{Name: "Query.Headers", Label: "WS Headers", Type: "string", Group: "transport", Multiline: true, Advanced: true},
 		FieldMeta{Name: "Query.HeaderType", Label: "Header Type", Type: "string", Group: "transport", Advanced: true},
 		FieldMeta{Name: "Query.ServiceName", Label: "gRPC Service Name", Type: "string", Group: "transport", Advanced: true},
 		FieldMeta{Name: "Query.Mode", Label: "gRPC Mode", Type: "string", Group: "transport", Advanced: true},
 		FieldMeta{Name: "Query.Extra", Label: "XHTTP Extra", Type: "string", Group: "transport", Multiline: true, Advanced: true},
-		FieldMeta{Name: "Query.Encryption", Label: "加密方式", Type: "string", Group: "transport", Advanced: true},
+		FieldMeta{Name: "Query.Encryption", Label: "Encryption", Type: "string", Group: "transport", Advanced: true},
 		FieldMeta{Name: "Query.PacketEncoding", Label: "Packet Encoding", Type: "string", Group: "transport", Advanced: true},
 		FieldMeta{Name: "Query.MaxEarlyData", Label: "Early Data", Type: "int", Group: "transport", Advanced: true},
 		FieldMeta{Name: "Query.EarlyDataHeader", Label: "Early Data Header", Type: "string", Group: "transport", Advanced: true},
@@ -40,14 +48,9 @@ func init() {
 		FieldMeta{Name: "Query.HttpUpgradeFastOpen", Label: "HTTP Upgrade Fast Open", Type: "int", Group: "transport", Advanced: true, Options: []string{"0", "1"}},
 		FieldMeta{Name: "Query.Method", Label: "HTTP Method", Type: "string", Group: "transport", Advanced: true},
 	)
-	MustRegisterProtocol(newProxyProtocolSpec(base, buildVLESSProxy, func(proxy Proxy) bool {
+	MustRegisterProtocol(newProxySurgeProtocolSpec(base, buildVLESSProxy, func(proxy Proxy) bool {
 		return proxyTypeMatches(proxy, "vless")
-	}, ConvertProxyToVless, EncodeVLESSURL))
-}
-
-var vlessXHTTPPreservedEmptyStringPaths = map[string]struct{}{
-	"download-settings.reality-opts.*": {},
-	"reality-opts.*":                   {},
+	}, ConvertProxyToVless, EncodeVLESSURL, buildVLESSSurgeLine))
 }
 
 var vlessXHTTPRealityOptsPreservedEmptyStringPaths = map[string]struct{}{
@@ -56,65 +59,105 @@ var vlessXHTTPRealityOptsPreservedEmptyStringPaths = map[string]struct{}{
 	"spider-x":   {},
 }
 
+var vlessXHTTPRealityFieldMappings = []vlessXHTTPFieldMapping{
+	{Normalized: "public-key", ExtraKeys: []string{"publicKey", "public-key"}, BuildKey: "publicKey"},
+	{Normalized: "short-id", ExtraKeys: []string{"shortId", "short-id"}, BuildKey: "shortId"},
+	{Normalized: "spider-x", ExtraKeys: []string{"spiderX", "spider-x"}, BuildKey: "spiderX"},
+	{Normalized: "support-x25519mlkem768", ExtraKeys: []string{"supportX25519MLKEM768", "support-x25519mlkem768"}, BuildKey: "supportX25519MLKEM768"},
+	{Normalized: "mldsa65-verify", ExtraKeys: []string{"mldsa65Verify", "mldsa65-verify"}, BuildKey: "mldsa65Verify"},
+}
+
 type vlessXHTTPFieldMapping struct {
 	Normalized string
 	ExtraKeys  []string
 	BuildKey   string
 }
 
-var vlessXHTTPExtraFieldMappings = []vlessXHTTPFieldMapping{
-	{Normalized: "headers", ExtraKeys: []string{"headers"}, BuildKey: "headers"},
-	{Normalized: "no-grpc-header", ExtraKeys: []string{"noGRPCHeader", "no-grpc-header"}, BuildKey: "noGRPCHeader"},
-	{Normalized: "x-padding-bytes", ExtraKeys: []string{"xPaddingBytes", "x-padding-bytes"}, BuildKey: "xPaddingBytes"},
-	{Normalized: "x-padding-obfs-mode", ExtraKeys: []string{"xPaddingObfsMode", "x-padding-obfs-mode"}, BuildKey: "xPaddingObfsMode"},
-	{Normalized: "x-padding-key", ExtraKeys: []string{"xPaddingKey", "x-padding-key"}, BuildKey: "xPaddingKey"},
-	{Normalized: "x-padding-header", ExtraKeys: []string{"xPaddingHeader", "x-padding-header"}, BuildKey: "xPaddingHeader"},
-	{Normalized: "x-padding-placement", ExtraKeys: []string{"xPaddingPlacement", "x-padding-placement"}, BuildKey: "xPaddingPlacement"},
-	{Normalized: "x-padding-method", ExtraKeys: []string{"xPaddingMethod", "x-padding-method"}, BuildKey: "xPaddingMethod"},
-	{Normalized: "uplink-http-method", ExtraKeys: []string{"uplinkHTTPMethod", "uplink-http-method"}, BuildKey: "uplinkHTTPMethod"},
-	{Normalized: "session-placement", ExtraKeys: []string{"sessionPlacement", "session-placement"}, BuildKey: "sessionPlacement"},
-	{Normalized: "session-key", ExtraKeys: []string{"sessionKey", "session-key"}, BuildKey: "sessionKey"},
-	{Normalized: "seq-placement", ExtraKeys: []string{"seqPlacement", "seq-placement"}, BuildKey: "seqPlacement"},
-	{Normalized: "seq-key", ExtraKeys: []string{"seqKey", "seq-key"}, BuildKey: "seqKey"},
-	{Normalized: "uplink-data-placement", ExtraKeys: []string{"uplinkDataPlacement", "uplink-data-placement"}, BuildKey: "uplinkDataPlacement"},
-	{Normalized: "uplink-data-key", ExtraKeys: []string{"uplinkDataKey", "uplink-data-key"}, BuildKey: "uplinkDataKey"},
-	{Normalized: "uplink-chunk-size", ExtraKeys: []string{"uplinkChunkSize", "uplink-chunk-size"}, BuildKey: "uplinkChunkSize"},
-	{Normalized: "sc-max-each-post-bytes", ExtraKeys: []string{"scMaxEachPostBytes", "sc-max-each-post-bytes"}, BuildKey: "scMaxEachPostBytes"},
-	{Normalized: "sc-min-posts-interval-ms", ExtraKeys: []string{"scMinPostsIntervalMs", "sc-min-posts-interval-ms"}, BuildKey: "scMinPostsIntervalMs"},
+// A single mapping keeps YAML imports and VLESS URL exports symmetric.
+type vlessXHTTPField struct {
+	extra    string
+	alias    string
+	children map[string]vlessXHTTPField
+	reality  bool
 }
 
-var vlessXHTTPDownloadFieldMappings = []vlessXHTTPFieldMapping{
-	{Normalized: "path", ExtraKeys: []string{"path"}, BuildKey: "path"},
-	{Normalized: "host", ExtraKeys: []string{"host"}, BuildKey: "host"},
-	{Normalized: "headers", ExtraKeys: []string{"headers"}, BuildKey: "headers"},
-	{Normalized: "no-grpc-header", ExtraKeys: []string{"noGRPCHeader", "no-grpc-header"}, BuildKey: "noGRPCHeader"},
-	{Normalized: "x-padding-bytes", ExtraKeys: []string{"xPaddingBytes", "x-padding-bytes"}, BuildKey: "xPaddingBytes"},
-	{Normalized: "x-padding-obfs-mode", ExtraKeys: []string{"xPaddingObfsMode", "x-padding-obfs-mode"}, BuildKey: "xPaddingObfsMode"},
-	{Normalized: "x-padding-key", ExtraKeys: []string{"xPaddingKey", "x-padding-key"}, BuildKey: "xPaddingKey"},
-	{Normalized: "x-padding-header", ExtraKeys: []string{"xPaddingHeader", "x-padding-header"}, BuildKey: "xPaddingHeader"},
-	{Normalized: "x-padding-placement", ExtraKeys: []string{"xPaddingPlacement", "x-padding-placement"}, BuildKey: "xPaddingPlacement"},
-	{Normalized: "x-padding-method", ExtraKeys: []string{"xPaddingMethod", "x-padding-method"}, BuildKey: "xPaddingMethod"},
-	{Normalized: "uplink-http-method", ExtraKeys: []string{"uplinkHTTPMethod", "uplink-http-method"}, BuildKey: "uplinkHTTPMethod"},
-	{Normalized: "session-placement", ExtraKeys: []string{"sessionPlacement", "session-placement"}, BuildKey: "sessionPlacement"},
-	{Normalized: "session-key", ExtraKeys: []string{"sessionKey", "session-key"}, BuildKey: "sessionKey"},
-	{Normalized: "seq-placement", ExtraKeys: []string{"seqPlacement", "seq-placement"}, BuildKey: "seqPlacement"},
-	{Normalized: "seq-key", ExtraKeys: []string{"seqKey", "seq-key"}, BuildKey: "seqKey"},
-	{Normalized: "uplink-data-placement", ExtraKeys: []string{"uplinkDataPlacement", "uplink-data-placement"}, BuildKey: "uplinkDataPlacement"},
-	{Normalized: "uplink-data-key", ExtraKeys: []string{"uplinkDataKey", "uplink-data-key"}, BuildKey: "uplinkDataKey"},
-	{Normalized: "uplink-chunk-size", ExtraKeys: []string{"uplinkChunkSize", "uplink-chunk-size"}, BuildKey: "uplinkChunkSize"},
-	{Normalized: "sc-max-each-post-bytes", ExtraKeys: []string{"scMaxEachPostBytes", "sc-max-each-post-bytes"}, BuildKey: "scMaxEachPostBytes"},
-	{Normalized: "sc-min-posts-interval-ms", ExtraKeys: []string{"scMinPostsIntervalMs", "sc-min-posts-interval-ms"}, BuildKey: "scMinPostsIntervalMs"},
-	{Normalized: "server", ExtraKeys: []string{"server"}, BuildKey: "server"},
-	{Normalized: "port", ExtraKeys: []string{"port"}, BuildKey: "port"},
-	{Normalized: "tls", ExtraKeys: []string{"tls"}, BuildKey: "tls"},
-	{Normalized: "alpn", ExtraKeys: []string{"alpn"}, BuildKey: "alpn"},
-	{Normalized: "ech-opts", ExtraKeys: []string{"echOpts", "ech-opts"}, BuildKey: "echOpts"},
-	{Normalized: "skip-cert-verify", ExtraKeys: []string{"skipCertVerify", "skip-cert-verify"}, BuildKey: "skipCertVerify"},
-	{Normalized: "fingerprint", ExtraKeys: []string{"fingerprint"}, BuildKey: "fingerprint"},
-	{Normalized: "certificate", ExtraKeys: []string{"certificate"}, BuildKey: "certificate"},
-	{Normalized: "private-key", ExtraKeys: []string{"privateKey", "private-key"}, BuildKey: "privateKey"},
-	{Normalized: "servername", ExtraKeys: []string{"serverName", "servername"}, BuildKey: "serverName"},
-	{Normalized: "client-fingerprint", ExtraKeys: []string{"clientFingerprint", "client-fingerprint"}, BuildKey: "clientFingerprint"},
+var vlessXHTTPReuseFields = map[string]vlessXHTTPField{
+	"max-concurrency":     {extra: "maxConcurrency"},
+	"max-connections":     {extra: "maxConnections"},
+	"c-max-reuse-times":   {extra: "cMaxReuseTimes"},
+	"h-max-request-times": {extra: "hMaxRequestTimes"},
+	"h-max-reusable-secs": {extra: "hMaxReusableSecs"},
+	"h-keep-alive-period": {extra: "hKeepAlivePeriod"},
+}
+
+var vlessXHTTPFields = map[string]vlessXHTTPField{
+	"headers":                  {},
+	"no-grpc-header":           {extra: "noGRPCHeader"},
+	"x-padding-bytes":          {extra: "xPaddingBytes"},
+	"x-padding-obfs-mode":      {extra: "xPaddingObfsMode"},
+	"x-padding-key":            {extra: "xPaddingKey"},
+	"x-padding-header":         {extra: "xPaddingHeader"},
+	"x-padding-placement":      {extra: "xPaddingPlacement"},
+	"x-padding-method":         {extra: "xPaddingMethod"},
+	"uplink-http-method":       {extra: "uplinkHTTPMethod"},
+	"session-placement":        {extra: "sessionIDPlacement", alias: "sessionPlacement"},
+	"session-key":              {extra: "sessionIDKey", alias: "sessionKey"},
+	"session-table":            {extra: "sessionIDTable"},
+	"session-length":           {extra: "sessionIDLength"},
+	"seq-placement":            {extra: "seqPlacement"},
+	"seq-key":                  {extra: "seqKey"},
+	"uplink-data-placement":    {extra: "uplinkDataPlacement"},
+	"uplink-data-key":          {extra: "uplinkDataKey"},
+	"uplink-chunk-size":        {extra: "uplinkChunkSize"},
+	"sc-max-each-post-bytes":   {extra: "scMaxEachPostBytes"},
+	"sc-min-posts-interval-ms": {extra: "scMinPostsIntervalMs"},
+	"reuse-settings":           {extra: "xmux", alias: "reuseSettings", children: vlessXHTTPReuseFields},
+	"download-settings": {extra: "downloadSettings", children: map[string]vlessXHTTPField{
+		"path":               {},
+		"host":               {},
+		"headers":            {},
+		"reuse-settings":     {extra: "xmux", alias: "reuseSettings", children: vlessXHTTPReuseFields},
+		"server":             {},
+		"port":               {},
+		"tls":                {},
+		"alpn":               {},
+		"shadow-tls-opts":    {extra: "shadowTLSOpts"},
+		"restls-opts":        {extra: "restlsOpts"},
+		"jls-opts":           {extra: "jlsOpts"},
+		"reality-opts":       {extra: "realityOpts", reality: true},
+		"skip-cert-verify":   {extra: "skipCertVerify"},
+		"name-cert-verify":   {extra: "nameCertVerify"},
+		"fingerprint":        {},
+		"certificate":        {},
+		"private-key":        {extra: "privateKey"},
+		"servername":         {alias: "serverName"},
+		"client-fingerprint": {extra: "clientFingerprint"},
+		// Retain these options in links generated by earlier SublinkPro versions.
+		"no-grpc-header":           {extra: "noGRPCHeader"},
+		"x-padding-bytes":          {extra: "xPaddingBytes"},
+		"x-padding-obfs-mode":      {extra: "xPaddingObfsMode"},
+		"x-padding-key":            {extra: "xPaddingKey"},
+		"x-padding-header":         {extra: "xPaddingHeader"},
+		"x-padding-placement":      {extra: "xPaddingPlacement"},
+		"x-padding-method":         {extra: "xPaddingMethod"},
+		"uplink-http-method":       {extra: "uplinkHTTPMethod"},
+		"session-placement":        {extra: "sessionIDPlacement", alias: "sessionPlacement"},
+		"session-key":              {extra: "sessionIDKey", alias: "sessionKey"},
+		"session-table":            {extra: "sessionIDTable"},
+		"session-length":           {extra: "sessionIDLength"},
+		"seq-placement":            {extra: "seqPlacement"},
+		"seq-key":                  {extra: "seqKey"},
+		"uplink-data-placement":    {extra: "uplinkDataPlacement"},
+		"uplink-data-key":          {extra: "uplinkDataKey"},
+		"uplink-chunk-size":        {extra: "uplinkChunkSize"},
+		"sc-max-each-post-bytes":   {extra: "scMaxEachPostBytes"},
+		"sc-min-posts-interval-ms": {extra: "scMinPostsIntervalMs"},
+		"ech-opts": {extra: "echOpts", children: map[string]vlessXHTTPField{
+			"enable":            {},
+			"config":            {},
+			"query-server-name": {extra: "queryServerName", alias: "query-server-name"},
+		}},
+	}},
 }
 
 type VLESS struct {
@@ -125,22 +168,29 @@ type VLESS struct {
 	Query  VLESSQuery  `json:"query"`
 }
 type VLESSQuery struct {
-	Security      string   `json:"security"`
-	Alpn          []string `json:"alpn"`
-	Sni           string   `json:"sni"`
-	Fp            string   `json:"fp"`
-	Sid           string   `json:"sid"`
-	Pbk           string   `json:"pbk"`
-	Flow          string   `json:"flow"`
-	Encryption    string   `json:"encryption"`
-	Type          string   `json:"type"`
-	HeaderType    string   `json:"headerType"`
-	Path          string   `json:"path"`
-	Host          string   `json:"host"`
-	ServiceName   string   `json:"serviceName,omitempty"`
-	Mode          string   `json:"mode,omitempty"`
-	Extra         string   `json:"extra,omitempty"`
-	AllowInsecure int      `json:"allowInsecure,omitempty"` // 跳过证书验证
+	// nil 表示沿用客户端默认行为；false 表示显式关闭该 REALITY 能力。
+	SupportX25519MLKEM768 *bool    `json:"supportX25519MLKEM768,omitempty"`
+	Security              string   `json:"security"`
+	Alpn                  []string `json:"alpn"`
+	Sni                   string   `json:"sni"`
+	Ech                   string   `json:"ech,omitempty"`
+	Fp                    string   `json:"fp"`
+	Fingerprint           string   `json:"fingerprint,omitempty"`
+	Sid                   string   `json:"sid"`
+	Pbk                   string   `json:"pbk"`
+	SpiderX               string   `json:"spiderX,omitempty"`
+	Mldsa65Verify         string   `json:"mldsa65Verify,omitempty"`
+	Flow                  string   `json:"flow"`
+	Encryption            string   `json:"encryption"`
+	Type                  string   `json:"type"`
+	HeaderType            string   `json:"headerType"`
+	Path                  string   `json:"path"`
+	Host                  string   `json:"host"`
+	Headers               string   `json:"headers,omitempty"` // Host 以外的 WebSocket 请求头（JSON 字符串），如 User-Agent
+	ServiceName           string   `json:"serviceName,omitempty"`
+	Mode                  string   `json:"mode,omitempty"`
+	Extra                 string   `json:"extra,omitempty"`
+	AllowInsecure         int      `json:"allowInsecure,omitempty"` // 跳过证书验证
 	// 新增：packet-encoding参数（xudp/packetaddr）
 	PacketEncoding string `json:"packetEncoding,omitempty"`
 	// 新增：ws传输层参数
@@ -162,7 +212,7 @@ func buildVLESSProxy(link Urls, config OutputConfig) (Proxy, error) {
 	if vless.Name == "" {
 		vless.Name = fmt.Sprintf("%s:%s", vless.Server, utils.GetPortString(vless.Port))
 	}
-	wsOpts := map[string]interface{}{"path": vless.Query.Path, "headers": map[string]interface{}{"Host": vless.Query.Host}}
+	wsOpts := map[string]interface{}{"path": vless.Query.Path, "headers": vlessWSHeaders(vless.Query.Headers, vless.Query.Host)}
 	if vless.Query.MaxEarlyData > 0 {
 		wsOpts["max-early-data"] = vless.Query.MaxEarlyData
 	}
@@ -201,12 +251,18 @@ func buildVLESSProxy(link Urls, config OutputConfig) (Proxy, error) {
 	xhttpOpts := buildVLESSXHTTPOpts(vless.Query)
 	applyVLESSXHTTPSkipCertOverride(xhttpOpts, config.Cert)
 	realityOpts := map[string]interface{}{"public-key": vless.Query.Pbk, "short-id": vless.Query.Sid}
+	if vless.Query.Security == "reality" {
+		realityOpts["spider-x"] = vless.Query.SpiderX
+		realityOpts["mldsa65-verify"] = vless.Query.Mldsa65Verify
+	}
 	DeleteOpts(wsOpts)
 	DeleteOpts(h2Opts)
 	DeleteOpts(httpOpts)
 	DeleteOpts(grpcOpts)
-	DeleteOptsWithPreservedEmptyStrings(xhttpOpts, vlessXHTTPPreservedEmptyStringPaths)
 	DeleteOpts(realityOpts)
+	if vless.Query.Security == "reality" && vless.Query.SupportX25519MLKEM768 != nil {
+		realityOpts["support-x25519mlkem768"] = *vless.Query.SupportX25519MLKEM768
+	}
 	tls := vless.Query.Security != "" && vless.Query.Security != "none"
 	skipCert := config.Cert || vless.Query.AllowInsecure == 1
 	var finalWsOpts, finalH2Opts, finalHttpOpts, finalGrpcOpts, finalXHTTPOpts map[string]interface{}
@@ -222,7 +278,8 @@ func buildVLESSProxy(link Urls, config OutputConfig) (Proxy, error) {
 	case "xhttp":
 		finalXHTTPOpts = xhttpOpts
 	}
-	return Proxy{Name: vless.Name, Type: "vless", Server: vless.Server, Port: FlexPort(utils.GetPortInt(vless.Port)), Servername: vless.Query.Sni, Uuid: vless.Uuid, Client_fingerprint: vless.Query.Fp, Network: vless.Query.Type, Flow: vless.Query.Flow, Alpn: vless.Query.Alpn, Encryption: vless.Query.Encryption, Packet_encoding: vless.Query.PacketEncoding, Ws_opts: finalWsOpts, H2_opts: finalH2Opts, Http_opts: finalHttpOpts, Grpc_opts: finalGrpcOpts, XHTTP_opts: finalXHTTPOpts, Reality_opts: realityOpts, Udp: config.Udp, Skip_cert_verify: skipCert, Tls: tls, Dialer_proxy: link.DialerProxyName}, nil
+	echoOpts := buildVLESSECHOpts(vless.Query.Ech)
+	return Proxy{Name: vless.Name, Type: "vless", Server: vless.Server, Port: FlexPort(utils.GetPortInt(vless.Port)), Servername: vless.Query.Sni, Uuid: vless.Uuid, Client_fingerprint: vless.Query.Fp, Fingerprint: vless.Query.Fingerprint, Network: vless.Query.Type, Flow: vless.Query.Flow, Alpn: vless.Query.Alpn, Encryption: vless.Query.Encryption, Packet_encoding: vless.Query.PacketEncoding, Ws_opts: finalWsOpts, H2_opts: finalH2Opts, Http_opts: finalHttpOpts, Grpc_opts: finalGrpcOpts, XHTTP_opts: finalXHTTPOpts, ECH_opts: echoOpts, Reality_opts: realityOpts, Udp: config.Udp, Skip_cert_verify: skipCert, Tls: tls, Dialer_proxy: link.DialerProxyName}, nil
 }
 
 // EncodeVLESSURL 将 VLESS 结构编码为 v2ray 常见的明文 URL 形式。
@@ -231,7 +288,7 @@ func EncodeVLESSURL(v VLESS) string {
 	u := url.URL{
 		Scheme: "vless",
 		User:   url.User(v.Uuid),
-		Host:   fmt.Sprintf("%s:%s", v.Server, utils.GetPortString(v.Port)),
+		Host:   formatURLHostPort(v.Server, utils.GetPortString(v.Port)),
 	}
 	q := u.Query()
 
@@ -242,7 +299,9 @@ func EncodeVLESSURL(v VLESS) string {
 
 	// TLS相关参数
 	q.Set("sni", v.Query.Sni)
+	q.Set("ech", v.Query.Ech)
 	q.Set("fp", v.Query.Fp)
+	q.Set("pcs", v.Query.Fingerprint)
 	if len(v.Query.Alpn) > 0 {
 		q.Set("alpn", strings.Join(v.Query.Alpn, ","))
 	}
@@ -250,6 +309,11 @@ func EncodeVLESSURL(v VLESS) string {
 	// Reality参数
 	q.Set("pbk", v.Query.Pbk)
 	q.Set("sid", v.Query.Sid)
+	q.Set("spx", v.Query.SpiderX)
+	q.Set("pqv", v.Query.Mldsa65Verify)
+	if v.Query.SupportX25519MLKEM768 != nil {
+		q.Set("support-x25519mlkem768", strconv.FormatBool(*v.Query.SupportX25519MLKEM768))
+	}
 
 	// VLESS特有参数
 	q.Set("flow", v.Query.Flow)
@@ -261,6 +325,7 @@ func EncodeVLESSURL(v VLESS) string {
 	// 传输层通用参数
 	q.Set("path", v.Query.Path)
 	q.Set("host", v.Query.Host)
+	q.Set("headers", v.Query.Headers)
 
 	// gRPC参数
 	if v.Query.ServiceName != "" {
@@ -279,6 +344,13 @@ func EncodeVLESSURL(v VLESS) string {
 	}
 	if v.Query.EarlyDataHeader != "" {
 		q.Set("eh", v.Query.EarlyDataHeader)
+	}
+	// 保留 HTTP Upgrade 扩展，避免 Mihomo 配置经 VLESS URI 往返转换后退化为普通 WebSocket。
+	if v.Query.HttpUpgrade == 1 {
+		q.Set("httpUpgrade", "1")
+	}
+	if v.Query.HttpUpgradeFastOpen == 1 {
+		q.Set("httpUpgradeFastOpen", "1")
 	}
 
 	// http传输层参数
@@ -350,10 +422,22 @@ func DecodeVLESSURL(s string) (VLESS, error) {
 	headerType := u.Query().Get("headerType")
 	pbk := u.Query().Get("pbk")
 	sid := u.Query().Get("sid")
+	spiderX := u.Query().Get("spx")
+	mldsa65Verify := u.Query().Get("pqv")
+	var supportX25519MLKEM768 *bool
+	if value, err := strconv.ParseBool(u.Query().Get("support-x25519mlkem768")); err == nil {
+		supportX25519MLKEM768 = &value
+	}
 	fp := u.Query().Get("fp")
+	fingerprint := sanitizeCertificateFingerprint(u.Query().Get("pcs"))
+	if fingerprint == "" {
+		fingerprint = sanitizeCertificateFingerprint(u.Query().Get("hpkp"))
+	}
 	sni := u.Query().Get("sni")
+	ech := u.Query().Get("ech")
 	path := u.Query().Get("path")
 	host := u.Query().Get("host")
+	headers := u.Query().Get("headers")
 	serviceName := u.Query().Get("serviceName")
 	mode := u.Query().Get("mode")
 	extra := u.Query().Get("extra")
@@ -416,8 +500,10 @@ func DecodeVLESSURL(s string) (VLESS, error) {
 		fmt.Println("pbk:", pbk)
 		fmt.Println("sid:", sid)
 		fmt.Println("fp:", fp)
+		fmt.Println("fingerprint:", fingerprint)
 		fmt.Println("alpn:", alpn)
 		fmt.Println("sni:", sni)
+		fmt.Println("ech:", ech)
 		fmt.Println("path:", path)
 		fmt.Println("host:", host)
 		fmt.Println("serviceName:", serviceName)
@@ -436,28 +522,34 @@ func DecodeVLESSURL(s string) (VLESS, error) {
 		Server: hostname,
 		Port:   port,
 		Query: VLESSQuery{
-			Security:            security,
-			Alpn:                alpn,
-			Sni:                 sni,
-			Fp:                  fp,
-			Sid:                 sid,
-			Pbk:                 pbk,
-			Flow:                flow,
-			Encryption:          encryption,
-			Type:                types,
-			HeaderType:          headerType,
-			Path:                path,
-			Host:                host,
-			ServiceName:         serviceName,
-			Mode:                mode,
-			Extra:               extra,
-			AllowInsecure:       allowInsecure,
-			PacketEncoding:      packetEncoding,
-			MaxEarlyData:        maxEarlyData,
-			EarlyDataHeader:     earlyDataHeader,
-			HttpUpgrade:         httpUpgrade,
-			HttpUpgradeFastOpen: httpUpgradeFastOpen,
-			Method:              method,
+			SupportX25519MLKEM768: supportX25519MLKEM768,
+			Security:              security,
+			Alpn:                  alpn,
+			Sni:                   sni,
+			Ech:                   ech,
+			Fp:                    fp,
+			Fingerprint:           fingerprint,
+			Sid:                   sid,
+			Pbk:                   pbk,
+			SpiderX:               spiderX,
+			Mldsa65Verify:         mldsa65Verify,
+			Flow:                  flow,
+			Encryption:            encryption,
+			Type:                  types,
+			HeaderType:            headerType,
+			Path:                  path,
+			Host:                  host,
+			Headers:               headers,
+			ServiceName:           serviceName,
+			Mode:                  mode,
+			Extra:                 extra,
+			AllowInsecure:         allowInsecure,
+			PacketEncoding:        packetEncoding,
+			MaxEarlyData:          maxEarlyData,
+			EarlyDataHeader:       earlyDataHeader,
+			HttpUpgrade:           httpUpgrade,
+			HttpUpgradeFastOpen:   httpUpgradeFastOpen,
+			Method:                method,
 		},
 	}, nil
 }
@@ -472,7 +564,9 @@ func ConvertProxyToVless(proxy Proxy) VLESS {
 		Port:   int(proxy.Port),
 		Query: VLESSQuery{
 			Sni:            proxy.Servername,
+			Ech:            buildVLESSECHQuery(proxy.ECH_opts),
 			Fp:             proxy.Client_fingerprint,
+			Fingerprint:    sanitizeCertificateFingerprint(proxy.Fingerprint),
 			Flow:           proxy.Flow,
 			Alpn:           proxy.Alpn,
 			Type:           proxy.Network,
@@ -498,6 +592,15 @@ func ConvertProxyToVless(proxy Proxy) VLESS {
 		if sid, ok := proxy.Reality_opts["short-id"].(string); ok {
 			vless.Query.Sid = sid
 		}
+		if spiderX, ok := proxy.Reality_opts["spider-x"].(string); ok {
+			vless.Query.SpiderX = spiderX
+		}
+		if verify, ok := proxy.Reality_opts["mldsa65-verify"].(string); ok {
+			vless.Query.Mldsa65Verify = verify
+		}
+		if value, exists := proxy.Reality_opts["support-x25519mlkem768"]; exists {
+			vless.Query.SupportX25519MLKEM768 = parseOptionalBool(value)
+		}
 	} else if proxy.Tls {
 		vless.Query.Security = "tls"
 	} else {
@@ -509,9 +612,11 @@ func ConvertProxyToVless(proxy Proxy) VLESS {
 		if path, ok := proxy.Ws_opts["path"].(string); ok {
 			vless.Query.Path = path
 		}
-		if headers, ok := proxy.Ws_opts["headers"].(map[string]interface{}); ok {
-			if host, ok := headers["Host"].(string); ok {
-				vless.Query.Host = host
+		headers := vlessHeadersFromValue(proxy.Ws_opts["headers"])
+		vless.Query.Host, headers = vlessHostAndExtraHeaders(headers)
+		if len(headers) > 0 {
+			if encoded, err := json.Marshal(headers); err == nil {
+				vless.Query.Headers = string(encoded)
 			}
 		}
 		if ed, ok := proxy.Ws_opts["max-early-data"].(int); ok {
@@ -593,7 +698,7 @@ func buildVLESSXHTTPOpts(query VLESSQuery) map[string]interface{} {
 	if query.Mode != "" {
 		xhttpOpts["mode"] = query.Mode
 	}
-	mergeXHTTPExtraMap(xhttpOpts, parseVLESSXHTTPExtra(query.Extra))
+	maps.Copy(xhttpOpts, parseVLESSXHTTPExtra(query.Extra))
 	return xhttpOpts
 }
 
@@ -625,7 +730,58 @@ func parseVLESSXHTTPExtra(extra string) map[string]interface{} {
 	if err := json.Unmarshal([]byte(extra), &parsed); err != nil {
 		return nil
 	}
-	return normalizeVLESSXHTTPExtra(parsed)
+	return mapVLESSXHTTPFields(parsed, vlessXHTTPFields, true)
+}
+
+func buildVLESSECHOpts(ech string) map[string]interface{} {
+	ech = strings.TrimSpace(ech)
+	if ech == "" {
+		return nil
+	}
+	opts := map[string]interface{}{"enable": true}
+	if strings.Contains(ech, "://") {
+		parts := strings.SplitN(ech, "+", 2)
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && !strings.Contains(parts[0], "://") {
+			opts["query-server-name"] = strings.TrimSpace(parts[0])
+		}
+		DeleteOpts(opts)
+		if len(opts) == 1 {
+			return opts
+		}
+		return opts
+	}
+	opts["config"] = ech
+	DeleteOpts(opts)
+	if len(opts) == 0 {
+		return nil
+	}
+	return opts
+}
+
+const defaultImportedECHResolver = "https://dns.alidns.com/dns-query"
+
+func buildVLESSECHQuery(echOpts map[string]interface{}) string {
+	if len(echOpts) == 0 {
+		return ""
+	}
+	if config, ok := echOpts["config"].(string); ok {
+		if trimmed := strings.TrimSpace(config); trimmed != "" {
+			return trimmed
+		}
+	}
+	enabled := true
+	if rawEnabled, ok := echOpts["enable"].(bool); ok {
+		enabled = rawEnabled
+	}
+	if !enabled {
+		return ""
+	}
+	queryServerName, _ := echOpts["query-server-name"].(string)
+	queryServerName = strings.TrimSpace(queryServerName)
+	if queryServerName == "" {
+		return ""
+	}
+	return queryServerName + "+" + defaultImportedECHResolver
 }
 
 func normalizeVLESSXHTTPMappedFields(source map[string]interface{}, mappings []vlessXHTTPFieldMapping) map[string]interface{} {
@@ -663,83 +819,80 @@ func buildVLESSXHTTPMappedFields(source map[string]interface{}, mappings []vless
 	return extra
 }
 
-func normalizeVLESSXHTTPExtra(extra map[string]interface{}) map[string]interface{} {
-	if len(extra) == 0 {
-		return nil
-	}
-	normalized := normalizeVLESSXHTTPMappedFields(extra, vlessXHTTPExtraFieldMappings)
-	if normalized == nil {
-		normalized = map[string]interface{}{}
-	}
-	if reuseSettings, ok := extra["reuseSettings"].(map[string]interface{}); ok && len(reuseSettings) > 0 {
-		if normalizedReuseSettings := normalizeVLESSXHTTPReuseSettings(reuseSettings); len(normalizedReuseSettings) > 0 {
-			normalized["reuse-settings"] = normalizedReuseSettings
+func mapVLESSXHTTPFields(source map[string]interface{}, fields map[string]vlessXHTTPField, toClash bool) map[string]interface{} {
+	mapped := make(map[string]interface{})
+	for clash, field := range fields {
+		extra := field.extra
+		if extra == "" {
+			extra = clash
 		}
-	}
-	if reuseSettings, ok := extra["reuse-settings"].(map[string]interface{}); ok && len(reuseSettings) > 0 {
-		if normalizedReuseSettings := normalizeVLESSXHTTPReuseSettings(reuseSettings); len(normalizedReuseSettings) > 0 {
-			normalized["reuse-settings"] = normalizedReuseSettings
+		input, output := clash, extra
+		if toClash {
+			input, output = extra, clash
 		}
-	}
-	if downloadSettings, ok := extra["downloadSettings"].(map[string]interface{}); ok && len(downloadSettings) > 0 {
-		if normalizedDownloadSettings := normalizeVLESSXHTTPDownloadSettings(downloadSettings); len(normalizedDownloadSettings) > 0 {
-			normalized["download-settings"] = normalizedDownloadSettings
+		value, exists := source[input]
+		if !exists && toClash && field.alias != "" {
+			value, exists = source[field.alias]
 		}
-	}
-	if downloadSettings, ok := extra["download-settings"].(map[string]interface{}); ok && len(downloadSettings) > 0 {
-		if normalizedDownloadSettings := normalizeVLESSXHTTPDownloadSettings(downloadSettings); len(normalizedDownloadSettings) > 0 {
-			normalized["download-settings"] = normalizedDownloadSettings
+		if !exists && toClash && clash != input {
+			value, exists = source[clash]
 		}
-	}
-	DeleteOptsWithPreservedEmptyStrings(normalized, vlessXHTTPPreservedEmptyStringPaths)
-	if len(normalized) == 0 {
-		return nil
-	}
-	return normalized
-}
-
-func normalizeVLESSXHTTPReuseSettings(settings map[string]interface{}) map[string]interface{} {
-	if len(settings) == 0 {
-		return nil
-	}
-	normalized := map[string]interface{}{}
-	for key, value := range settings {
-		switch key {
-		case "maxConcurrency", "max-concurrency":
-			normalized["max-concurrency"] = value
-		case "maxConnections", "max-connections":
-			normalized["max-connections"] = value
-		case "cMaxReuseTimes", "c-max-reuse-times":
-			normalized["c-max-reuse-times"] = value
-		case "hMaxRequestTimes", "h-max-request-times":
-			normalized["h-max-request-times"] = value
-		case "hMaxReusableSecs", "h-max-reusable-secs":
-			normalized["h-max-reusable-secs"] = value
-		case "hKeepAlivePeriod", "h-keep-alive-period":
-			normalized["h-keep-alive-period"] = value
+		if !exists || value == nil {
+			continue
 		}
+		if clash == "headers" {
+			headersMap, ok := value.(map[string]interface{})
+			if !ok || len(headersMap) == 0 {
+				continue
+			}
+		}
+		if field.reality {
+			children, ok := value.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			var mappedChildren map[string]interface{}
+			if toClash {
+				mappedChildren = normalizeVLESSXHTTPRealityOpts(children)
+			} else {
+				mappedChildren = buildVLESSXHTTPExtraRealityOpts(children)
+			}
+			if len(mappedChildren) == 0 {
+				continue
+			}
+			value = mappedChildren
+		} else if field.children != nil {
+			children, ok := value.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			mappedChildren := mapVLESSXHTTPFields(children, field.children, toClash)
+			if len(mappedChildren) == 0 {
+				continue
+			}
+			value = mappedChildren
+		} else if strVal, ok := value.(string); ok && strVal == "" {
+			continue
+		}
+		// Explicit zero values (e.g. false / 0) can override inherited download options.
+		mapped[output] = value
 	}
-	DeleteOpts(normalized)
-	if len(normalized) == 0 {
-		return nil
-	}
-	return normalized
+	return mapped
 }
 
 func normalizeVLESSXHTTPRealityOpts(settings map[string]interface{}) map[string]interface{} {
 	if len(settings) == 0 {
 		return nil
 	}
-	normalized := map[string]interface{}{}
+	normalized := normalizeVLESSXHTTPMappedFields(settings, vlessXHTTPRealityFieldMappings)
+	if normalized == nil {
+		normalized = map[string]interface{}{}
+	}
 	for key, value := range settings {
-		switch key {
-		case "publicKey", "public-key":
-			normalized["public-key"] = value
-		case "shortId", "short-id":
-			normalized["short-id"] = value
-		case "spiderX", "spider-x":
-			normalized["spider-x"] = value
+		if isVLESSXHTTPRealityKnownKey(key) {
+			continue
 		}
+		normalized[key] = value
 	}
 	DeleteOptsWithPreservedEmptyStrings(normalized, vlessXHTTPRealityOptsPreservedEmptyStringPaths)
 	if len(normalized) == 0 {
@@ -748,55 +901,25 @@ func normalizeVLESSXHTTPRealityOpts(settings map[string]interface{}) map[string]
 	return normalized
 }
 
-func normalizeVLESSXHTTPDownloadSettings(settings map[string]interface{}) map[string]interface{} {
-	if len(settings) == 0 {
-		return nil
-	}
-	normalized := normalizeVLESSXHTTPMappedFields(settings, vlessXHTTPDownloadFieldMappings)
-	if normalized == nil {
-		normalized = map[string]interface{}{}
-	}
-	for _, key := range []string{"realityOpts", "reality-opts"} {
-		if value, ok := settings[key]; ok {
-			if realityOpts, ok := value.(map[string]interface{}); ok && len(realityOpts) > 0 {
-				normalized["reality-opts"] = normalizeVLESSXHTTPRealityOpts(realityOpts)
+func isVLESSXHTTPRealityKnownKey(key string) bool {
+	for _, mapping := range vlessXHTTPRealityFieldMappings {
+		if key == mapping.Normalized {
+			return true
+		}
+		for _, alias := range mapping.ExtraKeys {
+			if key == alias {
+				return true
 			}
-			break
 		}
 	}
-	for _, key := range []string{"reuseSettings", "reuse-settings"} {
-		if value, ok := settings[key]; ok {
-			if reuseSettings, ok := value.(map[string]interface{}); ok && len(reuseSettings) > 0 {
-				normalized["reuse-settings"] = normalizeVLESSXHTTPReuseSettings(reuseSettings)
-			}
-			break
-		}
-	}
-	DeleteOptsWithPreservedEmptyStrings(normalized, vlessXHTTPPreservedEmptyStringPaths)
-	if len(normalized) == 0 {
-		return nil
-	}
-	return normalized
+	return false
 }
 
 func buildVLESSXHTTPExtra(xhttpOpts map[string]interface{}) string {
 	if len(xhttpOpts) == 0 {
 		return ""
 	}
-	extra := buildVLESSXHTTPMappedFields(xhttpOpts, vlessXHTTPExtraFieldMappings)
-	if extra == nil {
-		extra = map[string]interface{}{}
-	}
-	if reuseSettings, ok := xhttpOpts["reuse-settings"].(map[string]interface{}); ok && len(reuseSettings) > 0 {
-		if extraReuseSettings := buildVLESSXHTTPExtraReuseSettings(reuseSettings); len(extraReuseSettings) > 0 {
-			extra["reuseSettings"] = extraReuseSettings
-		}
-	}
-	if downloadSettings, ok := xhttpOpts["download-settings"].(map[string]interface{}); ok && len(downloadSettings) > 0 {
-		if extraDownloadSettings := buildVLESSXHTTPExtraDownloadSettings(downloadSettings); len(extraDownloadSettings) > 0 {
-			extra["downloadSettings"] = extraDownloadSettings
-		}
-	}
+	extra := mapVLESSXHTTPFields(xhttpOpts, vlessXHTTPFields, false)
 	if len(extra) == 0 {
 		return ""
 	}
@@ -807,84 +930,24 @@ func buildVLESSXHTTPExtra(xhttpOpts map[string]interface{}) string {
 	return string(encoded)
 }
 
-func buildVLESSXHTTPExtraReuseSettings(settings map[string]interface{}) map[string]interface{} {
-	if len(settings) == 0 {
-		return nil
-	}
-	extraSettings := map[string]interface{}{}
-	for key, value := range settings {
-		switch key {
-		case "max-concurrency":
-			extraSettings["maxConcurrency"] = value
-		case "max-connections":
-			extraSettings["maxConnections"] = value
-		case "c-max-reuse-times":
-			extraSettings["cMaxReuseTimes"] = value
-		case "h-max-request-times":
-			extraSettings["hMaxRequestTimes"] = value
-		case "h-max-reusable-secs":
-			extraSettings["hMaxReusableSecs"] = value
-		case "h-keep-alive-period":
-			extraSettings["hKeepAlivePeriod"] = value
-		}
-	}
-	if len(extraSettings) == 0 {
-		return nil
-	}
-	return extraSettings
-}
-
 func buildVLESSXHTTPExtraRealityOpts(settings map[string]interface{}) map[string]interface{} {
 	if len(settings) == 0 {
 		return nil
 	}
-	extraSettings := map[string]interface{}{}
-	for key, value := range settings {
-		switch key {
-		case "public-key":
-			extraSettings["publicKey"] = value
-		case "short-id":
-			extraSettings["shortId"] = value
-		case "spider-x":
-			extraSettings["spiderX"] = value
-		}
-	}
-	if len(extraSettings) == 0 {
-		return nil
-	}
-	return extraSettings
-}
-
-func buildVLESSXHTTPExtraDownloadSettings(settings map[string]interface{}) map[string]interface{} {
-	if len(settings) == 0 {
-		return nil
-	}
-	extraSettings := buildVLESSXHTTPMappedFields(settings, vlessXHTTPDownloadFieldMappings)
+	extraSettings := buildVLESSXHTTPMappedFields(settings, vlessXHTTPRealityFieldMappings)
 	if extraSettings == nil {
 		extraSettings = map[string]interface{}{}
 	}
-	if realityOpts, ok := settings["reality-opts"].(map[string]interface{}); ok && len(realityOpts) > 0 {
-		extraSettings["realityOpts"] = buildVLESSXHTTPExtraRealityOpts(realityOpts)
-	}
-	if reuseSettings, ok := settings["reuse-settings"].(map[string]interface{}); ok && len(reuseSettings) > 0 {
-		extraSettings["reuseSettings"] = buildVLESSXHTTPExtraReuseSettings(reuseSettings)
+	for key, value := range settings {
+		if isVLESSXHTTPRealityKnownKey(key) {
+			continue
+		}
+		extraSettings[key] = value
 	}
 	if len(extraSettings) == 0 {
 		return nil
 	}
 	return extraSettings
-}
-
-func mergeXHTTPExtraMap(target map[string]interface{}, extra map[string]interface{}) {
-	if len(target) == 0 || len(extra) == 0 {
-		for key, value := range extra {
-			target[key] = value
-		}
-		return
-	}
-	for key, value := range extra {
-		target[key] = value
-	}
 }
 
 func applyVLESSXHTTPSkipCertOverride(xhttpOpts map[string]interface{}, forceSkipCert bool) {
@@ -896,4 +959,269 @@ func applyVLESSXHTTPSkipCertOverride(xhttpOpts map[string]interface{}, forceSkip
 		return
 	}
 	downloadSettings["skip-cert-verify"] = true
+}
+
+// parseOptionalBool 解析 REALITY 可选布尔值，兼容 YAML 布尔、带引号字符串以及 1/0 写法。
+func parseOptionalBool(value interface{}) *bool {
+	switch v := value.(type) {
+	case bool:
+		b := v
+		return &b
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		parsed, err := strconv.ParseBool(trimmed)
+		if err != nil {
+			return nil
+		}
+		return &parsed
+	case int:
+		return optionalBoolFromInt(int64(v))
+	case int64:
+		return optionalBoolFromInt(v)
+	case float64:
+		if v == 1 {
+			return optionalBoolFromInt(1)
+		}
+		if v == 0 {
+			return optionalBoolFromInt(0)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func optionalBoolFromInt(value int64) *bool {
+	if value != 0 && value != 1 {
+		return nil
+	}
+	parsed := value == 1
+	return &parsed
+}
+
+// vlessWSHeaders 将 JSON 字符串保存的额外请求头与 Host 合并为 Clash ws-opts.headers
+func vlessWSHeaders(encoded, host string) map[string]interface{} {
+	headers := map[string]interface{}{}
+	if encoded != "" {
+		if err := json.Unmarshal([]byte(encoded), &headers); err != nil || headers == nil {
+			headers = map[string]interface{}{}
+		}
+	}
+	if host != "" {
+		for key := range headers {
+			if strings.EqualFold(key, "host") {
+				delete(headers, key)
+			}
+		}
+		headers["Host"] = host
+	}
+	return headers
+}
+
+// vlessHeadersFromValue 将 Clash ws-opts.headers 统一转换为 map[string]interface{}
+func vlessHeadersFromValue(value interface{}) map[string]interface{} {
+	switch headers := value.(type) {
+	case map[string]interface{}:
+		return headers
+	case map[string]string:
+		converted := make(map[string]interface{}, len(headers))
+		for key, header := range headers {
+			converted[key] = header
+		}
+		return converted
+	default:
+		return nil
+	}
+}
+
+// vlessHostAndExtraHeaders 拆分出 Host（大小写不敏感）与其余请求头
+func vlessHostAndExtraHeaders(headers map[string]interface{}) (string, map[string]interface{}) {
+	if len(headers) == 0 {
+		return "", nil
+	}
+	host := ""
+	extra := make(map[string]interface{}, len(headers))
+	for key, value := range headers {
+		if strings.EqualFold(key, "host") {
+			if header, ok := value.(string); ok && header != "" && host == "" {
+				host = header
+				continue
+			}
+		}
+		extra[key] = value
+	}
+	return host, extra
+}
+
+// buildVLESSSurgeLine targets Surge iOS 6 / Mac 6.12 and rejects settings
+// that cannot be represented instead of silently changing the transport.
+func buildVLESSSurgeLine(link string, config OutputConfig) (string, string, error) {
+	v, err := DecodeVLESSURL(link)
+	if err != nil {
+		return "", "", err
+	}
+	q := v.Query
+	u, err := url.Parse(link)
+	if err != nil {
+		return "", "", err
+	}
+	network := strings.ToLower(q.Type)
+	security := strings.ToLower(q.Security)
+	if security != "" && security != "none" && security != "tls" && security != "reality" {
+		return "", "", fmt.Errorf("surge vless: unsupported security %q", security)
+	}
+	if q.Ech != "" || (q.HeaderType != "" && q.HeaderType != "none") {
+		return "", "", fmt.Errorf("surge vless: ECH and TCP header obfuscation are unsupported")
+	}
+	switch network {
+	case "", "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp":
+	default:
+		return "", "", fmt.Errorf("surge vless: unsupported transport %q", network)
+	}
+	ws := network == "ws" || network == "httpupgrade"
+	if security == "reality" && (q.Pbk == "" || ws) {
+		return "", "", fmt.Errorf("surge vless: REALITY requires a public key and RAW, gRPC or XHTTP")
+	}
+	if network == "grpc" && security != "tls" && security != "reality" {
+		return "", "", fmt.Errorf("surge vless: gRPC requires TLS or REALITY")
+	}
+	if q.Flow != "" {
+		if q.Flow != "xtls-rprx-vision" && q.Flow != "xtls-rprx-vision-udp443" {
+			return "", "", fmt.Errorf("surge vless: unsupported flow %q", q.Flow)
+		}
+		encrypted := q.Encryption != "" && q.Encryption != "none"
+		if network == "grpc" || (!encrypted && (ws || network == "xhttp" || network == "splithttp" || (security != "tls" && security != "reality"))) {
+			return "", "", fmt.Errorf("surge vless: incompatible Vision transport or security")
+		}
+	}
+	parts := []string{fmt.Sprintf("%s = vless, %s, %s", v.Name, replaceSurgeHost(v.Server, config), utils.GetPortString(v.Port))}
+	add := func(key, value string) {
+		if value != "" {
+			parts = append(parts, key+"="+surgeVLESSValue(value))
+		}
+	}
+	add("username", v.Uuid)
+	add("flow", q.Flow)
+	add("encryption", q.Encryption)
+	add("sni", q.Sni)
+	add("alpn", strings.Join(q.Alpn, ","))
+	switch security {
+	case "reality":
+		add("reality-public-key", q.Pbk)
+		add("reality-short-id", q.Sid)
+	case "tls":
+		add("tls", "true")
+		add("skip-cert-verify", strconv.FormatBool(config.Cert || q.AllowInsecure == 1))
+		add("server-cert-fingerprint-sha256", q.Fingerprint)
+		add("server-cert-verify-name", u.Query().Get("vcn"))
+	}
+	if ws {
+		add("ws", "true")
+		add("ws-path", q.Path)
+		if network == "httpupgrade" || q.HttpUpgrade == 1 {
+			add("ws-http-upgrade", "true")
+		}
+		headers := map[string]any{}
+		if q.Headers != "" {
+			if err := json.Unmarshal([]byte(q.Headers), &headers); err != nil {
+				return "", "", fmt.Errorf("surge vless: invalid WS headers: %w", err)
+			}
+		}
+		add("ws-headers", surgeVLESSHeaders(vlessWSHeaders(q.Headers, q.Host)))
+	}
+	if network == "grpc" {
+		add("grpc", "true")
+		add("grpc-service-name", q.ServiceName)
+		add("grpc-authority", u.Query().Get("authority"))
+		if q.Mode != "" && q.Mode != "gun" && q.Mode != "multi" {
+			return "", "", fmt.Errorf("surge vless: unsupported gRPC mode %q", q.Mode)
+		}
+		add("grpc-mode", q.Mode)
+	}
+	if network == "xhttp" || network == "splithttp" {
+		if err := appendSurgeVLESSXHTTP(q, add); err != nil {
+			return "", "", err
+		}
+	}
+	// VLESS always uses XUDP in Surge; udp-relay is not a VLESS parameter.
+	line := strings.Join(parts, ", ")
+	if strings.ContainsAny(line, "\r\n") {
+		return "", "", fmt.Errorf("surge vless: newline in proxy definition")
+	}
+	return line, v.Name, nil
+}
+
+func surgeVLESSValue(value string) string {
+	if strings.ContainsAny(value, ",\"\\") || strings.TrimSpace(value) != value {
+		return strconv.Quote(value)
+	}
+	return value
+}
+
+func surgeVLESSHeaders(headers map[string]any) string {
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	values := make([]string, 0, len(keys))
+	for _, key := range keys {
+		values = append(values, key+":"+fmt.Sprint(headers[key]))
+	}
+	return strings.Join(values, "|")
+}
+
+func appendSurgeVLESSXHTTP(q VLESSQuery, add func(string, string)) error {
+	if q.Mode != "" && q.Mode != "auto" && q.Mode != "stream-one" && q.Mode != "stream-up" && q.Mode != "packet-up" {
+		return fmt.Errorf("surge vless: unsupported XHTTP mode %q", q.Mode)
+	}
+	add("xhttp", "true")
+	add("xhttp-path", q.Path)
+	add("xhttp-host", q.Host)
+	add("xhttp-mode", q.Mode)
+	if strings.TrimSpace(q.Extra) == "" {
+		return nil
+	}
+	var extra map[string]any
+	if err := json.Unmarshal([]byte(q.Extra), &extra); err != nil {
+		return fmt.Errorf("surge vless: invalid XHTTP extra: %w", err)
+	}
+	if extra["downloadSettings"] != nil {
+		return fmt.Errorf("surge vless: XHTTP downloadSettings is unsupported")
+	}
+	if headers, ok := extra["headers"].(map[string]any); ok {
+		add("xhttp-headers", surgeVLESSHeaders(headers))
+	}
+	mapping := map[string]string{
+		"xPaddingBytes": "padding-bytes", "xPaddingObfsMode": "padding-obfs",
+		"xPaddingKey": "padding-key", "xPaddingHeader": "padding-header",
+		"xPaddingPlacement": "padding-placement", "xPaddingMethod": "padding-method",
+		"uplinkHTTPMethod": "uplink-method", "sessionIDPlacement": "session-placement",
+		"sessionIDKey": "session-key", "sessionIDTable": "session-table", "sessionIDLength": "session-length",
+		"seqPlacement": "seq-placement", "seqKey": "seq-key", "uplinkDataPlacement": "uplink-data-placement",
+		"uplinkDataKey": "uplink-data-key", "uplinkChunkSize": "uplink-chunk-size",
+		"noGRPCHeader": "no-grpc-header", "scMaxEachPostBytes": "max-each-post-bytes",
+		"scMinPostsIntervalMs": "min-posts-interval",
+	}
+	keys := make([]string, 0, len(mapping))
+	for key := range mapping {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if value, ok := extra[key]; ok {
+			add("xhttp-"+mapping[key], fmt.Sprint(value))
+		}
+	}
+	if xmux, ok := extra["xmux"].(map[string]any); ok {
+		for _, pair := range [][2]string{{"maxConcurrency", "max-concurrency"}, {"maxConnections", "max-connections"}, {"cMaxReuseTimes", "max-reuse-times"}, {"hMaxRequestTimes", "max-request-times"}, {"hMaxReusableSecs", "max-reusable-secs"}, {"hKeepAlivePeriod", "keep-alive"}} {
+			if value, ok := xmux[pair[0]]; ok {
+				add("xhttp-xmux-"+pair[1], fmt.Sprint(value))
+			}
+		}
+	}
+	return nil
 }
