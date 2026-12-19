@@ -13,6 +13,10 @@ func Backup(r *gin.Engine) {
 	{
 		// 演示模式下禁止备份
 		BackupGroup.GET("/download", middlewares.DemoModeRestrict, api.Backup)
+		BackupGroup.GET("/download/:filename", middlewares.DemoModeRestrict, api.BackupDownloadFile)
+		BackupGroup.GET("/list", middlewares.DemoModeRestrict, api.BackupList)
+		BackupGroup.POST("/create", middlewares.DemoModeRestrict, api.BackupCreate)
+		BackupGroup.DELETE("/:filename", middlewares.DemoModeRestrict, api.BackupDeleteFile)
 	}
 
 }
