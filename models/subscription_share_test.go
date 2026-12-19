@@ -135,3 +135,53 @@ func TestSubscriptionShareRecordAccessSetsLastAccessAt(t *testing.T) {
 		t.Fatalf("expected last_access_at to be set, got %v", stored.LastAccessAt)
 	}
 }
+
+func TestSubscriptionShareAccessLimitAndUAFilter(t *testing.T) {
+	setupSubscriptionShareTestDB(t)
+
+	share := &SubscriptionShare{
+		SubscriptionID:    1,
+		Name:              "restricted",
+		ExpireType:        ExpireTypeNever,
+		MaxAccessCount:    2,
+		AllowedUserAgents: "clash, surge\nmihomo",
+	}
+	if err := share.Add(); err != nil {
+		t.Fatalf("add share: %v", err)
+	}
+
+	if share.IsAccessLimitReached() {
+		t.Fatalf("expected limit not reached initially")
+	}
+	share.RecordAccess()
+	if share.IsAccessLimitReached() {
+		t.Fatalf("expected limit not reached at 1/2")
+	}
+	share.RecordAccess()
+	if !share.IsAccessLimitReached() {
+		t.Fatalf("expected limit reached at 2/2")
+	}
+
+	if !share.IsUserAgentAllowed("Clash.Meta/1.19") {
+		t.Fatalf("expected Clash.Meta UA allowed")
+	}
+	if !share.IsUserAgentAllowed("Surge/5.0") {
+		t.Fatalf("expected Surge UA allowed")
+	}
+	if share.IsUserAgentAllowed("curl/8.0") {
+		t.Fatalf("expected curl UA rejected")
+	}
+	if share.IsUserAgentAllowed("") {
+		t.Fatalf("expected empty UA rejected when allowlist is set")
+	}
+
+	// 清空规则后默认放行
+	share.MaxAccessCount = 0
+	share.AllowedUserAgents = ""
+	if err := share.Update(); err != nil {
+		t.Fatalf("update share: %v", err)
+	}
+	if share.IsAccessLimitReached() || !share.IsUserAgentAllowed("curl/8.0") {
+		t.Fatalf("expected unrestricted after clearing rules")
+	}
+}

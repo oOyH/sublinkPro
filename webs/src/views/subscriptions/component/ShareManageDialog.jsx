@@ -78,6 +78,8 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
     expire_type: EXPIRE_TYPE_NEVER,
     expire_days: 30,
     expire_at: '',
+    max_access_count: 0,
+    allowed_user_agents: '',
     enabled: true
   });
 
@@ -159,6 +161,8 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
       expire_type: EXPIRE_TYPE_NEVER,
       expire_days: 30,
       expire_at: '',
+      max_access_count: 0,
+      allowed_user_agents: '',
       enabled: true
     });
     setFormOpen(true);
@@ -174,6 +178,8 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
       expire_type: share.expire_type || EXPIRE_TYPE_NEVER,
       expire_days: share.expire_days || 30,
       expire_at: share.expire_at ? share.expire_at.substring(0, 16) : '',
+      max_access_count: share.max_access_count || 0,
+      allowed_user_agents: share.allowed_user_agents || '',
       enabled: share.enabled !== false
     });
     setFormOpen(true);
@@ -184,6 +190,8 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
     try {
       const data = {
         ...formData,
+        max_access_count: Math.max(0, parseInt(formData.max_access_count, 10) || 0),
+        allowed_user_agents: (formData.allowed_user_agents || '').trim(),
         subscription_id: subscription.ID
       };
 
@@ -413,14 +421,47 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
                 <LinkIcon fontSize="small" />
               </Box>
               <Box sx={{ flex: 1, minWidth: 0 }}>
-                <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.35 }}>
+                <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.35 }} useFlexGap flexWrap="wrap">
                   <Typography variant="body2" fontWeight={600} noWrap sx={{ color: primaryText }}>
                     {share.name || '未命名分享'}
                   </Typography>
                   {share.is_legacy && <Chip label="默认" size="small" sx={legacyChipSx} />}
+                  {share.max_access_count > 0 && (share.access_count || 0) >= share.max_access_count && (
+                    <Chip
+                      label="已达上限"
+                      size="small"
+                      sx={{
+                        height: 20,
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        bgcolor: withAlpha(palette.warning.main, isDark ? 0.18 : 0.1),
+                        color: palette.warning.main,
+                        border: '1px solid',
+                        borderColor: withAlpha(palette.warning.main, isDark ? 0.38 : 0.22),
+                        '& .MuiChip-label': { px: 0.85 }
+                      }}
+                    />
+                  )}
+                  {Boolean(share.allowed_user_agents && share.allowed_user_agents.trim()) && (
+                    <Chip
+                      label="UA受限"
+                      size="small"
+                      sx={{
+                        height: 20,
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        bgcolor: withAlpha(palette.info.main, isDark ? 0.18 : 0.1),
+                        color: palette.info.main,
+                        border: '1px solid',
+                        borderColor: withAlpha(palette.info.main, isDark ? 0.38 : 0.22),
+                        '& .MuiChip-label': { px: 0.85 }
+                      }}
+                    />
+                  )}
                 </Stack>
                 <Typography variant="caption" sx={{ color: expired ? tertiaryText : secondaryText }}>
-                  {getExpireText(share)} · 访问 {share.access_count || 0} 次
+                  {getExpireText(share)} · 访问 {share.access_count || 0}
+                  {share.max_access_count > 0 ? `/${share.max_access_count}` : ''} 次
                 </Typography>
               </Box>
             </Box>
@@ -585,9 +626,10 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
         onClose={() => setFormOpen(false)}
         maxWidth="xs"
         fullWidth
+        fullScreen={isMobile}
         slotProps={{
           paper: {
-            sx: getDialogPaperSx(false)
+            sx: getDialogPaperSx(isMobile)
           }
         }}
       >
@@ -659,6 +701,30 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
                 InputLabelProps={{ shrink: true }}
               />
             )}
+
+            <TextField
+              label="最大访问次数（可选）"
+              type="number"
+              value={formData.max_access_count}
+              onChange={(e) => setFormData({ ...formData, max_access_count: Math.max(0, parseInt(e.target.value, 10) || 0) })}
+              size="small"
+              fullWidth
+              inputProps={{ min: 0 }}
+              helperText="设为 0 表示不限制访问次数"
+            />
+
+            <TextField
+              label="允许的 User-Agent（可选）"
+              value={formData.allowed_user_agents}
+              onChange={(e) => setFormData({ ...formData, allowed_user_agents: e.target.value })}
+              placeholder="例如：Clash, Surge, mihomo"
+              size="small"
+              fullWidth
+              multiline
+              minRows={2}
+              maxRows={4}
+              helperText="支持逗号、分号或换行分隔，大小写不敏感匹配；留空不限制客户端"
+            />
 
             {editingShare && (
               <FormControlLabel

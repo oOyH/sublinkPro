@@ -19,23 +19,27 @@ type ShareListReq struct {
 
 // ShareCreateReq 创建分享请求
 type ShareCreateReq struct {
-	SubscriptionID int    `json:"subscription_id" binding:"required"`
-	Name           string `json:"name"`
-	Token          string `json:"token"` // 可选，为空则自动生成
-	ExpireType     int    `json:"expire_type"`
-	ExpireDays     int    `json:"expire_days"`
-	ExpireAt       string `json:"expire_at"` // ISO格式日期时间字符串
+	SubscriptionID    int    `json:"subscription_id" binding:"required"`
+	Name              string `json:"name"`
+	Token             string `json:"token"` // 可选，为空则自动生成
+	ExpireType        int    `json:"expire_type"`
+	ExpireDays        int    `json:"expire_days"`
+	ExpireAt          string `json:"expire_at"`           // ISO格式日期时间字符串
+	MaxAccessCount    int    `json:"max_access_count"`    // 最大访问次数（0表示不限制）
+	AllowedUserAgents string `json:"allowed_user_agents"` // 允许的 User-Agent 关键词
 }
 
 // ShareUpdateReq 更新分享请求
 type ShareUpdateReq struct {
-	ID         int    `json:"id" binding:"required"`
-	Name       string `json:"name"`
-	Token      string `json:"token"`
-	ExpireType int    `json:"expire_type"`
-	ExpireDays int    `json:"expire_days"`
-	ExpireAt   string `json:"expire_at"`
-	Enabled    bool   `json:"enabled"`
+	ID                int     `json:"id" binding:"required"`
+	Name              string  `json:"name"`
+	Token             string  `json:"token"`
+	ExpireType        int     `json:"expire_type"`
+	ExpireDays        int     `json:"expire_days"`
+	ExpireAt          string  `json:"expire_at"`
+	Enabled           bool    `json:"enabled"`
+	MaxAccessCount    *int    `json:"max_access_count"`
+	AllowedUserAgents *string `json:"allowed_user_agents"`
 }
 
 func parseShareExpireAt(expireType int, raw string) (*time.Time, error) {
@@ -87,14 +91,21 @@ func ShareAdd(c *gin.Context) {
 		return
 	}
 
+	maxAccess := req.MaxAccessCount
+	if maxAccess < 0 {
+		maxAccess = 0
+	}
+
 	share := &models.SubscriptionShare{
-		SubscriptionID: req.SubscriptionID,
-		Name:           req.Name,
-		Token:          req.Token,
-		ExpireType:     req.ExpireType,
-		ExpireDays:     req.ExpireDays,
-		ExpireAt:       expireAt,
-		Enabled:        true,
+		SubscriptionID:    req.SubscriptionID,
+		Name:              req.Name,
+		Token:             req.Token,
+		ExpireType:        req.ExpireType,
+		ExpireDays:        req.ExpireDays,
+		ExpireAt:          expireAt,
+		Enabled:           true,
+		MaxAccessCount:    maxAccess,
+		AllowedUserAgents: strings.TrimSpace(req.AllowedUserAgents),
 	}
 
 	if err := share.Add(); err != nil {
@@ -134,6 +145,16 @@ func ShareUpdate(c *gin.Context) {
 	share.ExpireDays = req.ExpireDays
 	share.ExpireAt = expireAt
 	share.Enabled = req.Enabled
+	if req.MaxAccessCount != nil {
+		if *req.MaxAccessCount < 0 {
+			share.MaxAccessCount = 0
+		} else {
+			share.MaxAccessCount = *req.MaxAccessCount
+		}
+	}
+	if req.AllowedUserAgents != nil {
+		share.AllowedUserAgents = strings.TrimSpace(*req.AllowedUserAgents)
+	}
 
 	if err := share.Update(); err != nil {
 		utils.Error("更新分享失败: %v", err)

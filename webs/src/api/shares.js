@@ -14,7 +14,7 @@ export function getShares(subId) {
 
 /**
  * 创建新分享
- * @param {object} data 分享数据 { subscription_id, name, token?, expire_type, expire_days?, expire_at? }
+ * @param {object} data 分享数据 { subscription_id, name, token?, expire_type, expire_days?, expire_at?, max_access_count?, allowed_user_agents? }
  */
 export function createShare(data) {
   return request({
@@ -26,7 +26,7 @@ export function createShare(data) {
 
 /**
  * 更新分享设置
- * @param {object} data 分享数据 { id, name, token, expire_type, expire_days?, expire_at?, enabled }
+ * @param {object} data 分享数据 { id, name, token, expire_type, expire_days?, expire_at?, enabled, max_access_count?, allowed_user_agents? }
  */
 export function updateShare(data) {
   return request({

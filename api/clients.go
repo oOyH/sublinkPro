@@ -79,6 +79,24 @@ func GetClient(c *gin.Context) {
 		return
 	}
 
+	// 检查最大访问次数限制
+	if share.IsAccessLimitReached() {
+		utils.Warn("分享链接已达到最大访问次数限制: %s (%d/%d)", token, share.AccessCount, share.MaxAccessCount)
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"msg": "分享链接已达到最大访问次数限制",
+		})
+		return
+	}
+
+	// 检查 User-Agent 白名单
+	if !share.IsUserAgentAllowed(c.GetHeader("User-Agent")) {
+		utils.Warn("分享链接 User-Agent 受限: %s (ua=%s)", token, c.GetHeader("User-Agent"))
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"msg": "当前客户端 User-Agent 不在允许访问列表",
+		})
+		return
+	}
+
 	// 获取关联订阅
 	var sub models.Subcription
 	sub.ID = share.SubscriptionID

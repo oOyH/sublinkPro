@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 	"sublink/cache"
 	"sublink/database"
 	"sublink/utils"
@@ -28,9 +29,11 @@ type SubscriptionShare struct {
 	ExpireDays     int        `gorm:"default:0" json:"expire_days"`     // 过期天数
 	ExpireAt       *time.Time `json:"expire_at"`                        // 过期时间
 	IsLegacy       bool       `gorm:"default:false" json:"is_legacy"`   // 是否为迁移的老链接
-	Enabled        bool       `gorm:"default:true" json:"enabled"`      // 是否启用
-	AccessCount    int        `gorm:"default:0" json:"access_count"`    // 访问次数
-	LastAccessAt   *time.Time `json:"last_access_at"`                   // 最后访问时间
+	Enabled           bool       `gorm:"default:true" json:"enabled"`          // 是否启用
+	AccessCount       int        `gorm:"default:0" json:"access_count"`        // 访问次数
+	MaxAccessCount    int        `gorm:"default:0" json:"max_access_count"`    // 最大访问次数（0表示不限制）
+	AllowedUserAgents string     `gorm:"type:text" json:"allowed_user_agents"` // 允许的 User-Agent 关键词（逗号/换行分隔，空表示不限制）
+	LastAccessAt      *time.Time `json:"last_access_at"`                       // 最后访问时间
 	CreatedAt      time.Time  `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt      time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
 }
@@ -150,12 +153,14 @@ func (s *SubscriptionShare) Update() error {
 	}
 
 	err := database.DB.Model(s).Updates(map[string]interface{}{
-		"name":        s.Name,
-		"token":       s.Token,
-		"expire_type": s.ExpireType,
-		"expire_days": s.ExpireDays,
-		"expire_at":   s.ExpireAt,
-		"enabled":     s.Enabled,
+		"name":                s.Name,
+		"token":               s.Token,
+		"expire_type":         s.ExpireType,
+		"expire_days":         s.ExpireDays,
+		"expire_at":           s.ExpireAt,
+		"enabled":             s.Enabled,
+		"max_access_count":    s.MaxAccessCount,
+		"allowed_user_agents": s.AllowedUserAgents,
 	}).Error
 	if err != nil {
 		return err
@@ -256,6 +261,35 @@ func (s *SubscriptionShare) IsExpired() bool {
 	default:
 		return false
 	}
+}
+
+// IsAccessLimitReached 检查是否已达到最大访问次数限制
+func (s *SubscriptionShare) IsAccessLimitReached() bool {
+	return s.MaxAccessCount > 0 && s.AccessCount >= s.MaxAccessCount
+}
+
+// IsUserAgentAllowed 检查请求的 User-Agent 是否在允许列表中（空配置表示不限制）
+func (s *SubscriptionShare) IsUserAgentAllowed(userAgent string) bool {
+	raw := strings.TrimSpace(s.AllowedUserAgents)
+	if raw == "" {
+		return true
+	}
+	uaLower := strings.ToLower(strings.TrimSpace(userAgent))
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ';'
+	})
+	hasRule := false
+	for _, p := range parts {
+		rule := strings.ToLower(strings.TrimSpace(p))
+		if rule == "" {
+			continue
+		}
+		hasRule = true
+		if uaLower != "" && strings.Contains(uaLower, rule) {
+			return true
+		}
+	}
+	return !hasRule
 }
 
 // RecordAccess 记录一次访问

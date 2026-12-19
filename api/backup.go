@@ -2,14 +2,69 @@ package api
 
 import (
 	"archive/zip"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sublink/config"
+	"sublink/database"
 	"sublink/utils"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
+
+func createSQLiteBackupSnapshot(db *gorm.DB) (string, func(), error) {
+	if db == nil {
+		return "", nil, fmt.Errorf("database not initialized")
+	}
+	tmpDir, err := os.MkdirTemp("", "sublink-sqlite-backup-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(tmpDir)
+	}
+	snapshotPath := filepath.Join(tmpDir, "sublink.db")
+	if err := db.Exec("VACUUM INTO ?", snapshotPath).Error; err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return snapshotPath, cleanup, nil
+}
+
+func isLiveSQLiteFile(name string) bool {
+	lower := strings.ToLower(name)
+	return lower == "sublink.db" ||
+		lower == "sublink.db-wal" ||
+		lower == "sublink.db-shm" ||
+		lower == "sublink.db-journal"
+}
+
+func addFileToZip(zipWriter *zip.Writer, srcPath, zipEntryName string) error {
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return err
+	}
+	header, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return err
+	}
+	header.Name = filepath.ToSlash(zipEntryName)
+	header.Method = zip.Deflate
+	writer, err := zipWriter.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	file, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = io.Copy(writer, file)
+	return err
+}
 
 func Backup(c *gin.Context) {
 	// 创建临时文件用于存储压缩包
@@ -44,10 +99,26 @@ func Backup(c *gin.Context) {
 		{sourcePath: templatePath, zipName: "template"},
 	}
 
+	// SQLite WAL 模式下使用 VACUUM INTO 生成事务一致的单文件快照，避免直接拷贝活文件导致损坏或丢失 -wal 写入
+	var sqliteSnapshotPath string
+	if database.Dialect == database.DialectSQLite && database.DB != nil {
+		snapshotPath, cleanup, snapErr := createSQLiteBackupSnapshot(database.DB)
+		if snapErr != nil {
+			utils.Warn("SQLite VACUUM INTO 快照失败，回退为目录文件备份: %v", snapErr)
+		} else {
+			sqliteSnapshotPath = snapshotPath
+			defer cleanup()
+		}
+	}
+
 	// 遍历文件夹并添加到zip文件中
 	for _, folder := range folders {
 		baseDir := folder.sourcePath
 		zipPrefix := folder.zipName
+
+		if _, statErr := os.Stat(baseDir); os.IsNotExist(statErr) {
+			continue
+		}
 
 		// filepath.Walk 会遍历所有子文件和子目录
 		walkErr := filepath.Walk(baseDir, func(path string, info os.FileInfo, err error) error {
@@ -57,6 +128,10 @@ func Backup(c *gin.Context) {
 
 			// 跳过 GeoIP 数据库文件，该文件体积大且可重新下载
 			if !info.IsDir() && info.Name() == "GeoLite2-City.mmdb" {
+				return nil
+			}
+			// 已生成 SQLite 一致性快照时，跳过活数据库及 -wal/-shm/-journal 文件
+			if zipPrefix == "db" && sqliteSnapshotPath != "" && !info.IsDir() && isLiveSQLiteFile(info.Name()) {
 				return nil
 			}
 
@@ -115,6 +190,14 @@ func Backup(c *gin.Context) {
 		// 在 Walk 循环结束后，统一检查错误
 		if walkErr != nil {
 			utils.FailWithMsg(c, "备份目录 '"+zipPrefix+"' 失败: "+walkErr.Error())
+			return
+		}
+	}
+
+	// 写入干净的 SQLite 一致性快照
+	if sqliteSnapshotPath != "" {
+		if err := addFileToZip(zipWriter, sqliteSnapshotPath, "db/sublink.db"); err != nil {
+			utils.FailWithMsg(c, "写入 SQLite 快照失败: "+err.Error())
 			return
 		}
 	}
