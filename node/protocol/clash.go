@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sublink/cache"
 	"sublink/utils"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -447,21 +448,36 @@ func DecodeClash(proxys []Proxy, yamlfile string, customGroups ...[]CustomProxyG
 }
 
 // decodeClash 是 DecodeClash 的实现。
+func fetchRemoteTemplate(rawURL string) ([]byte, error) {
+	const maxTemplateBytes = 16 * 1024 * 1024 // 16MB
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("remote template returned status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTemplateBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxTemplateBytes {
+		return nil, fmt.Errorf("remote template exceeds %d MB limit", maxTemplateBytes/(1024*1024))
+	}
+	return data, nil
+}
+
 // removed: 调用方已移除的节点名（例如 SNI 非法），与端口范围无法表示的节点一起从代理组和 dialer-proxy 引用中清理。
 func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, customGroups ...[]CustomProxyGroup) ([]byte, error) {
 	// 读取 YAML 文件
 	var data []byte
 	var err error
 	if strings.Contains(yamlfile, "://") {
-		resp, err := http.Get(yamlfile)
+		data, err = fetchRemoteTemplate(yamlfile)
 		if err != nil {
-			utils.Error("http.Get error: %v", err)
-			return nil, err
-		}
-		defer resp.Body.Close()
-		data, err = io.ReadAll(resp.Body)
-		if err != nil {
-			utils.Error("error: %v", err)
+			utils.Error("fetchRemoteTemplate error: %v", err)
 			return nil, err
 		}
 	} else {

@@ -1,4 +1,4 @@
-import request from './request';
+import request, { getLoginPath } from './request';
 
 function parseStreamEventData(data) {
   if (!data) {
@@ -113,7 +113,10 @@ export async function generateTemplateAICandidateStream(data, handlers = {}) {
 
   if (response.status === 401) {
     localStorage.removeItem('accessToken');
-    window.location.href = '/login';
+    const loginPath = getLoginPath();
+    if (window.location.pathname !== loginPath) {
+      window.location.href = loginPath;
+    }
   }
 
   if (!response.ok) {

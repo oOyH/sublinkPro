@@ -246,9 +246,11 @@ func buildMySQLConnectionInfo(rawDSN string) (*dbConnectionInfo, error) {
 		}
 
 		cfg = mysqlcfg.NewConfig()
-		cfg.User = parsed.User.Username()
-		password, _ := parsed.User.Password()
-		cfg.Passwd = password
+		if parsed.User != nil {
+			cfg.User = parsed.User.Username()
+			password, _ := parsed.User.Password()
+			cfg.Passwd = password
+		}
 		cfg.Net = "tcp"
 		cfg.Addr = parsed.Host
 		cfg.DBName = dbName
@@ -486,10 +488,10 @@ func configureConnectionPool(db *gorm.DB, dialect string) {
 
 	switch dialect {
 	case DialectSQLite:
-		sqlDB.SetMaxIdleConns(10)
-		sqlDB.SetMaxOpenConns(100)
+		sqlDB.SetMaxIdleConns(4)
+		sqlDB.SetMaxOpenConns(10)
 		sqlDB.SetConnMaxLifetime(time.Hour)
-		utils.Info("SQLite 连接池配置完成: MaxIdle=10, MaxOpen=100, MaxLifetime=1h")
+		utils.Info("SQLite 连接池配置完成: MaxIdle=4, MaxOpen=10, MaxLifetime=1h")
 	default:
 		sqlDB.SetMaxIdleConns(10)
 		sqlDB.SetMaxOpenConns(100)

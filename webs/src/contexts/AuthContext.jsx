@@ -15,6 +15,7 @@ const AuthContext = createContext(null);
 let eventSource = null;
 let heartbeatTimeout = null;
 let reconnectTimeout = null;
+let sseRetryCount = 0;
 
 function getPayloadData(payload) {
   return payload?.data || payload || {};
@@ -139,21 +140,23 @@ export function AuthProvider({ children }) {
 
   // SSE 连接
   const connectSSE = useCallback(() => {
-    if (eventSource?.readyState === 1) return; // 已连接
+    if (eventSource?.readyState === 0 || eventSource?.readyState === 1) return; // 连接中或已连接
 
     const token = localStorage.getItem('accessToken');
     if (!token) return;
 
-    const tokenStr = token.replace('Bearer ', '');
+    const tokenStr = encodeURIComponent(token.replace(/^Bearer\s+/i, ''));
     const url = `/api/sse?token=${tokenStr}`;
 
     if (eventSource) {
       eventSource.close();
+      eventSource = null;
     }
 
     eventSource = new EventSource(url);
 
     eventSource.onopen = () => {
+      sseRetryCount = 0;
       console.log('SSE 已连接');
       resetHeartbeat();
     };
@@ -228,15 +231,28 @@ export function AuthProvider({ children }) {
 
     eventSource.onerror = (err) => {
       console.error('SSE 错误:', err);
+      if (heartbeatTimeout) {
+        clearTimeout(heartbeatTimeout);
+        heartbeatTimeout = null;
+      }
       if (eventSource) {
         eventSource.close();
         eventSource = null;
       }
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      console.log('5秒后尝试重连 SSE...');
+      if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
+      }
+      if (!localStorage.getItem('accessToken') || sseRetryCount >= 10) {
+        return;
+      }
+      const delay = Math.min(30000, 5000 * Math.pow(2, sseRetryCount));
+      sseRetryCount += 1;
+      console.log(`${delay / 1000}秒后尝试重连 SSE...`);
       reconnectTimeout = setTimeout(() => {
+        reconnectTimeout = null;
         connectSSE();
-      }, 5000);
+      }, delay);
     };
   }, [resetHeartbeat]);
 
@@ -264,8 +280,15 @@ export function AuthProvider({ children }) {
       eventSource.close();
       eventSource = null;
     }
-    if (reconnectTimeout) clearTimeout(reconnectTimeout);
-    if (heartbeatTimeout) clearTimeout(heartbeatTimeout);
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+    if (heartbeatTimeout) {
+      clearTimeout(heartbeatTimeout);
+      heartbeatTimeout = null;
+    }
+    sseRetryCount = 0;
   }, []);
 
   // 通知变化时保存到 localStorage
@@ -293,7 +316,10 @@ export function AuthProvider({ children }) {
     };
 
     initAuth();
-  }, [connectSSE]);
+    return () => {
+      disconnectSSE();
+    };
+  }, [connectSSE, disconnectSSE]);
 
   // 登录 - 支持验证码和记住密码
   const login = async (username, password, captchaKey, captchaCode, rememberMe = false, turnstileToken = '') => {

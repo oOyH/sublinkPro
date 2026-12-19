@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 	"sublink/database"
 	"sublink/models"
@@ -10,6 +11,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func sameOriginBaseURL(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
 
 type User struct {
 	ID       int
@@ -91,8 +101,14 @@ func UserPages(c *gin.Context) {
 func UserSet(c *gin.Context) {
 	NewUsername := c.PostForm("username")
 	NewPassword := c.PostForm("password")
+	CurrentPassword := c.PostForm("oldPassword")
+	TotpCode := c.PostForm("totpCode")
 	if NewUsername == "" || NewPassword == "" {
 		utils.FailWithMsg(c, "用户名或密码不能为空")
+		return
+	}
+	if CurrentPassword == "" {
+		utils.FailWithMsg(c, "请提供当前密码进行身份验证")
 		return
 	}
 	username, _ := c.Get("username")
@@ -101,6 +117,10 @@ func UserSet(c *gin.Context) {
 	// 先查找用户获取ID
 	if err := user.Find(); err != nil {
 		utils.FailWithMsg(c, "用户不存在")
+		return
+	}
+	if err := requireMFAReauth(user, CurrentPassword, TotpCode); err != nil {
+		utils.FailWithMsg(c, err.Error())
 		return
 	}
 
@@ -263,7 +283,12 @@ func UserListAIModels(c *gin.Context) {
 	}
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" {
-		apiKey = current.RawAPIKey
+		if sameOriginBaseURL(baseURL, current.BaseURL) {
+			apiKey = current.RawAPIKey
+		} else if current.RawAPIKey != "" {
+			utils.FailWithMsg(c, "更换接口地址后请重新填写 API Key")
+			return
+		}
 	}
 	extraHeaders := req.ExtraHeaders
 	if len(extraHeaders) == 0 {
@@ -404,7 +429,12 @@ func UserTestAISettings(c *gin.Context) {
 	}
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" {
-		apiKey = current.RawAPIKey
+		if sameOriginBaseURL(baseURL, current.BaseURL) {
+			apiKey = current.RawAPIKey
+		} else if current.RawAPIKey != "" {
+			utils.FailWithMsg(c, "更换接口地址后请重新填写 API Key")
+			return
+		}
 	}
 	temperature := req.Temperature
 	if temperature == 0 {

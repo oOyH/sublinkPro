@@ -1,10 +1,16 @@
 import axios from 'axios';
 
-function isAnonymousAuthRequest(config = {}) {
-  const requestUrl = config.url || '';
-  const hasAuthHeader = Boolean(config.headers?.Authorization || config.headers?.authorization);
+const ANONYMOUS_AUTH_PREFIXES = ['/v1/auth/login', '/v1/auth/captcha', '/v1/auth/mfa/verify'];
 
-  return requestUrl.startsWith('/v1/auth/') && !hasAuthHeader;
+function isAnonymousAuthRequest(config = {}) {
+  const requestUrl = String(config.url || '');
+  return ANONYMOUS_AUTH_PREFIXES.some((prefix) => requestUrl.startsWith(prefix));
+}
+
+export function getLoginPath() {
+  const rawBase = (typeof window !== 'undefined' && window.__SUBLINK_CONFIG__?.basePath) || import.meta.env.VITE_APP_BASE_NAME || '';
+  const normalized = String(rawBase).replace(/\/+$/, '');
+  return `${normalized}/login`;
 }
 
 // 创建 axios 实例
@@ -16,12 +22,14 @@ const request = axios.create({
   }
 });
 
-// 请求拦截器 - 添加 token
+// 请求拦截器 - 添加 token（匿名登录/验证码/MFA 验证接口不附带旧 token）
 request.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem('accessToken');
-    if (token) {
-      config.headers.Authorization = token;
+    if (!isAnonymousAuthRequest(config)) {
+      const token = localStorage.getItem('accessToken');
+      if (token) {
+        config.headers.Authorization = token;
+      }
     }
     return config;
   },
@@ -81,7 +89,10 @@ request.interceptors.response.use(
       // 401 未授权 - 清除 token 并跳转登录
       if (status === 401 && !isAnonymousAuthRequest(requestConfig)) {
         localStorage.removeItem('accessToken');
-        window.location.href = '/login';
+        const loginPath = getLoginPath();
+        if (window.location.pathname !== loginPath) {
+          window.location.href = loginPath;
+        }
       }
 
       // 403 禁止访问

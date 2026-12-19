@@ -41,6 +41,15 @@ func CheckUnlockWithAdapter(proxyAdapter constant.Proxy, timeout time.Duration, 
 		wg.Add(1)
 		go func(index int, providerName string) {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					results[index] = models.UnlockProviderResult{
+						Provider: providerName,
+						Status:   models.UnlockStatusError,
+						Reason:   "checker_panic",
+					}
+				}
+			}()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 

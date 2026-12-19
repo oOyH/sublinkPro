@@ -107,9 +107,20 @@ func (broker *SSEBroker) RemoveClient(clientChan chan []byte) {
 	broker.closingClients <- clientChan
 }
 
+func (broker *SSEBroker) publishNonBlocking(msg []byte) {
+	if broker == nil || broker.Notifier == nil {
+		return
+	}
+	select {
+	case broker.Notifier <- msg:
+	default:
+		utils.Debug("SSE 广播队列已满，丢弃一条消息")
+	}
+}
+
 // Broadcast sends a message to all clients
 func (broker *SSEBroker) Broadcast(message string) {
-	broker.Notifier <- []byte(message)
+	broker.publishNonBlocking([]byte(message))
 }
 
 // BroadcastJSONEvent sends structured JSON data to all SSE clients.
@@ -120,7 +131,7 @@ func (broker *SSEBroker) BroadcastJSONEvent(event string, payload interface{}) {
 		return
 	}
 	msg := fmt.Sprintf("event: %s\ndata: %s\n\n", event, jsonData)
-	broker.Notifier <- []byte(msg)
+	broker.publishNonBlocking([]byte(msg))
 }
 
 // ProgressPayload defines the payload for progress updates.
@@ -151,5 +162,5 @@ func (broker *SSEBroker) BroadcastProgress(payload ProgressPayload) {
 		return
 	}
 	msg := fmt.Sprintf("event: task_progress\ndata: %s\n\n", jsonData)
-	broker.Notifier <- []byte(msg)
+	broker.publishNonBlocking([]byte(msg))
 }

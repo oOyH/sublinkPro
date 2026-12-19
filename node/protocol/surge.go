@@ -2,9 +2,7 @@ package protocol
 
 import (
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,15 +92,9 @@ func DecodeSurge(proxys, groups []string, file string) (string, error) {
 	var surge []byte
 	var err error
 	if strings.Contains(file, "://") {
-		resp, err := http.Get(file)
+		surge, err = fetchRemoteTemplate(file)
 		if err != nil {
-			log.Println("http.Get error", err)
-			return "", err
-		}
-		defer resp.Body.Close()
-		surge, err = io.ReadAll(resp.Body)
-		if err != nil {
-			log.Printf("error: %v", err)
+			log.Printf("fetchRemoteTemplate error: %v", err)
 			return "", err
 		}
 	} else {

@@ -26,9 +26,12 @@ var once sync.Once
 func GetSchedulerManager() *SchedulerManager {
 	once.Do(func() {
 		globalScheduler = &SchedulerManager{
-			cron: cron.New(cron.WithParser(cron.NewParser(
-				cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow,
-			))),
+			cron: cron.New(
+				cron.WithParser(cron.NewParser(
+					cron.Minute|cron.Hour|cron.Dom|cron.Month|cron.Dow,
+				)),
+				cron.WithChain(cron.Recover(cron.DefaultLogger)),
+			),
 			jobs: make(map[int]cron.EntryID),
 		}
 	})
@@ -41,9 +44,14 @@ func (sm *SchedulerManager) Start() {
 	utils.Info("定时任务管理器已启动")
 }
 
-// Stop 停止定时任务管理器
+// Stop 停止定时任务管理器并等待运行中任务结束（最多等待 5 秒）
 func (sm *SchedulerManager) Stop() {
-	sm.cron.Stop()
+	ctx := sm.cron.Stop()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		utils.Warn("定时任务管理器等待运行中任务结束超时，已强制返回")
+	}
 	utils.Info("定时任务管理器已停止")
 }
 

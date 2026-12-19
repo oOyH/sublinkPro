@@ -609,7 +609,11 @@ func LoadClashConfigFromURLWithReporter(ctx context.Context, id int, urlStr stri
 		}
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	const maxMainSubResponseBytes = 32 * 1024 * 1024 // 32MB
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMainSubResponseBytes+1))
+	if err == nil && len(data) > maxMainSubResponseBytes {
+		err = fmt.Errorf("订阅响应体超过最大限制 (%d MB)", maxMainSubResponseBytes/(1024*1024))
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, context.Canceled
