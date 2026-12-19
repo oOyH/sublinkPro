@@ -5,6 +5,10 @@ package scheduler
 const (
 	// JobIDHostCleanup Host过期清理任务ID
 	JobIDHostCleanup = -101
+	// JobIDAutoBackup 定时自动备份任务ID
+	JobIDAutoBackup = -102
+	// JobIDDataCleanup 访问日志与历史任务自动清理ID
+	JobIDDataCleanup = -103
 
 	// 预留区间 -100 ~ -199 用于未来系统任务
 	// 新增系统任务时按顺序递减分配ID

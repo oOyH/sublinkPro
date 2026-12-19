@@ -10,6 +10,8 @@ import (
 	"sublink/database"
 	"sublink/utils"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // 过期类型常量
@@ -292,16 +294,49 @@ func (s *SubscriptionShare) IsUserAgentAllowed(userAgent string) bool {
 	return !hasRule
 }
 
+// ConsumeAccess 原子递增访问次数并校验最大访问次数上限，防止并发绕过与计数丢失。
+// 返回 allowed=false 表示已达到最大访问次数限制。
+func (s *SubscriptionShare) ConsumeAccess() (bool, error) {
+	if database.DB == nil {
+		if s.IsAccessLimitReached() {
+			return false, nil
+		}
+		s.AccessCount++
+		now := time.Now()
+		s.LastAccessAt = &now
+		subscriptionShareCache.Set(s.ID, *s)
+		return true, nil
+	}
+
+	now := time.Now()
+	res := database.DB.Model(&SubscriptionShare{}).
+		Where("id = ? AND (max_access_count <= 0 OR access_count < max_access_count)", s.ID).
+		Updates(map[string]interface{}{
+			"access_count":   gorm.Expr("access_count + 1"),
+			"last_access_at": &now,
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return false, nil
+	}
+
+	var updated SubscriptionShare
+	if err := database.DB.First(&updated, s.ID).Error; err == nil {
+		*s = updated
+		subscriptionShareCache.Set(updated.ID, updated)
+	} else {
+		s.AccessCount++
+		s.LastAccessAt = &now
+		subscriptionShareCache.Set(s.ID, *s)
+	}
+	return true, nil
+}
+
 // RecordAccess 记录一次访问
 func (s *SubscriptionShare) RecordAccess() {
-	s.AccessCount++
-	now := time.Now()
-	s.LastAccessAt = &now
-	database.DB.Model(s).Updates(map[string]interface{}{
-		"access_count":   s.AccessCount,
-		"last_access_at": s.LastAccessAt,
-	})
-	subscriptionShareCache.Set(s.ID, *s)
+	_, _ = s.ConsumeAccess()
 }
 
 // List 获取所有分享列表

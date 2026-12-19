@@ -30,24 +30,51 @@ request.interceptors.request.use(
   }
 );
 
+async function tryParseJsonBlob(data, contentType) {
+  if (!(data instanceof Blob)) {
+    return null;
+  }
+  const type = String(data.type || contentType || '').toLowerCase();
+  if (!type.includes('application/json') && !type.includes('text/json')) {
+    return null;
+  }
+  try {
+    const text = await data.text();
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 // 响应拦截器 - 处理错误
 request.interceptors.response.use(
-  (response) => {
+  async (response) => {
     const data = response.data;
+    const parsedBlob = await tryParseJsonBlob(data, response.headers?.['content-type']);
+    const payload = parsedBlob || data;
+
     // 检查业务逻辑错误码（后端返回 code 非 200 表示业务错误）
-    if (data && typeof data.code === 'number' && data.code !== 200) {
+    if (payload && typeof payload.code === 'number' && payload.code !== 200) {
       // 构造业务错误对象并 reject，让调用方的 catch 能够捕获
-      const error = new Error(data.msg || '操作失败');
-      error.response = response;
-      error.code = data.code;
-      error.data = data;
+      const error = new Error(payload.msg || '操作失败');
+      error.response = parsedBlob ? { ...response, data: parsedBlob } : response;
+      error.code = payload.code;
+      error.data = payload;
       error.isBusinessError = true; // 标记为业务错误，便于区分
       return Promise.reject(error);
     }
     return data;
   },
-  (error) => {
+  async (error) => {
     if (error.response) {
+      const parsedBlob = await tryParseJsonBlob(error.response.data, error.response.headers?.['content-type']);
+      if (parsedBlob) {
+        error.response.data = parsedBlob;
+        if (parsedBlob.msg) {
+          error.message = parsedBlob.msg;
+        }
+      }
+
       const { status } = error.response;
       const requestConfig = error.config || {};
 

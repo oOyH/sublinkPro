@@ -17,6 +17,8 @@ func Backup(r *gin.Engine) {
 		BackupGroup.GET("/list", middlewares.DemoModeRestrict, api.BackupList)
 		BackupGroup.POST("/create", middlewares.DemoModeRestrict, api.BackupCreate)
 		BackupGroup.DELETE("/:filename", middlewares.DemoModeRestrict, api.BackupDeleteFile)
+		BackupGroup.GET("/config", middlewares.DemoModeRestrict, api.BackupConfigGet)
+		BackupGroup.POST("/config", middlewares.DemoModeRestrict, api.BackupConfigSave)
 	}
 
 }

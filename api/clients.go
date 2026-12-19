@@ -124,8 +124,17 @@ func GetClient(c *gin.Context) {
 		return
 	}
 
-	// 更新访问统计
-	share.RecordAccess()
+	// 原子更新访问统计并校验最大访问次数上限（防止并发绕过）
+	allowed, err := share.ConsumeAccess()
+	if err != nil {
+		utils.Warn("记录分享访问失败: %s, err=%v", token, err)
+	} else if !allowed {
+		utils.Warn("分享链接已达到最大访问次数限制: %s", token)
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"msg": "分享链接已达到最大访问次数限制",
+		})
+		return
+	}
 
 	// 保存 ShareID 到上下文，供IP日志记录使用
 	c.Set("shareID", share.ID)

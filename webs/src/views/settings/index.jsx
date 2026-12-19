@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 
 // material-ui
 import Box from '@mui/material/Box';
@@ -13,6 +13,7 @@ import LanguageIcon from '@mui/icons-material/Language';
 import TelegramIcon from '@mui/icons-material/Telegram';
 import TuneIcon from '@mui/icons-material/Tune';
 import StorageIcon from '@mui/icons-material/Storage';
+import BackupIcon from '@mui/icons-material/Backup';
 
 // project imports
 import MainCard from 'ui-component/cards/MainCard';
@@ -21,6 +22,7 @@ import SubscriptionAddressSettings from './components/SubscriptionAddressSetting
 import TelegramSettings from './components/TelegramSettings';
 import NodeDedupSettings from './components/NodeDedupSettings';
 import DatabaseMigrationSettings from './components/DatabaseMigrationSettings';
+import BackupSettings from './components/BackupSettings';
 
 // ==============================|| Tab Panel ||============================== //
 
@@ -50,9 +52,9 @@ export default function UserSettings() {
     setTabValue(newValue);
   };
 
-  const showMessage = (message, severity = 'success') => {
+  const showMessage = useCallback((message, severity = 'success') => {
     setSnackbar({ open: true, message, severity });
-  };
+  }, []);
 
   return (
     <MainCard title="用户中心">
@@ -83,6 +85,7 @@ export default function UserSettings() {
           />
           <Tab icon={<TuneIcon sx={{ mr: 1 }} />} iconPosition="start" label="节点去重" {...a11yProps(3)} />
           <Tab icon={<StorageIcon sx={{ mr: 1 }} />} iconPosition="start" label="数据迁移" {...a11yProps(4)} />
+          <Tab icon={<BackupIcon sx={{ mr: 1 }} />} iconPosition="start" label="数据备份" {...a11yProps(5)} />
         </Tabs>
       </Box>
 
@@ -104,6 +107,10 @@ export default function UserSettings() {
 
       <TabPanel value={tabValue} index={4}>
         <DatabaseMigrationSettings showMessage={showMessage} />
+      </TabPanel>
+
+      <TabPanel value={tabValue} index={5}>
+        <BackupSettings showMessage={showMessage} />
       </TabPanel>
 
       {/* 提示消息 */}

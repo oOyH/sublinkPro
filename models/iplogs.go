@@ -2,9 +2,11 @@ package models
 
 import (
 	"strconv"
+	"strings"
 	"sublink/cache"
 	"sublink/database"
 	"sublink/utils"
+	"time"
 )
 
 type SubLogs struct {
@@ -108,6 +110,57 @@ func GetSubLogsBySubcriptionID(subcriptionID int) []SubLogs {
 // GetSubLogsByShareID 根据分享ID获取日志列表
 func GetSubLogsByShareID(shareID int) []SubLogs {
 	return subLogsCache.GetByIndex("shareID", strconv.Itoa(shareID))
+}
+
+func parseSubLogTime(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		"2006-01-02 15:04:05",
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, trimmed, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// CleanupOldSubLogs 清理早于 before 的订阅访问日志（同步数据库与缓存）
+func CleanupOldSubLogs(before time.Time) (int64, error) {
+	if database.DB == nil {
+		return 0, nil
+	}
+	var all []SubLogs
+	if err := database.DB.Find(&all).Error; err != nil {
+		return 0, err
+	}
+	var expiredIDs []int
+	for _, item := range all {
+		if ts, ok := parseSubLogTime(item.Date); ok && ts.Before(before) {
+			expiredIDs = append(expiredIDs, item.ID)
+		}
+	}
+	if len(expiredIDs) == 0 {
+		return 0, nil
+	}
+	var totalDeleted int64
+	for _, chunk := range database.ChunkIntSlice(expiredIDs, database.BatchSize) {
+		res := database.DB.Where("id IN ?", chunk).Delete(&SubLogs{})
+		if res.Error != nil {
+			return totalDeleted, res.Error
+		}
+		totalDeleted += res.RowsAffected
+		for _, id := range chunk {
+			subLogsCache.Delete(id)
+		}
+	}
+	return totalDeleted, nil
 }
 
 // Del 删除IP (Write-Through)

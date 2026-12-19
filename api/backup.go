@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	backupSvc "sublink/services/backup"
+	"sublink/services/scheduler"
 	"sublink/utils"
 
 	"github.com/gin-gonic/gin"
@@ -110,4 +111,25 @@ func BackupDeleteFile(c *gin.Context) {
 		return
 	}
 	utils.OkWithMsg(c, "删除成功")
+}
+
+// BackupConfigGet 获取定时自动备份配置
+func BackupConfigGet(c *gin.Context) {
+	cfg := scheduler.GetAutoBackupConfig()
+	utils.OkDetailed(c, "获取成功", cfg)
+}
+
+// BackupConfigSave 保存定时自动备份配置并重载定时任务
+func BackupConfigSave(c *gin.Context) {
+	var req scheduler.AutoBackupConfig
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "msg": "参数错误: " + err.Error()})
+		return
+	}
+	saved, err := scheduler.SaveAutoBackupConfig(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "msg": err.Error()})
+		return
+	}
+	utils.OkDetailed(c, "保存成功", saved)
 }

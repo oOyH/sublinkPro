@@ -104,6 +104,16 @@ func (sm *SchedulerManager) LoadFromDatabase() error {
 		utils.Error("创建Host过期清理任务失败: %v", err)
 	}
 
+	// 启动定时自动备份任务（按系统配置）
+	if err := sm.StartAutoBackupTask(); err != nil {
+		utils.Error("创建定时自动备份任务失败: %v", err)
+	}
+
+	// 启动历史任务与访问日志自动清理任务
+	if err := sm.StartDataCleanupTask(); err != nil {
+		utils.Error("创建历史数据清理任务失败: %v", err)
+	}
+
 	return nil
 }
 

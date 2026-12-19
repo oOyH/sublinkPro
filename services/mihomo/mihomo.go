@@ -22,6 +22,7 @@ import (
 	"github.com/metacubex/mihomo/constant"
 	"gopkg.in/yaml.v3"
 	"sync"
+	"sync/atomic"
 )
 
 var defaultQualityCheckURLs = []string{
@@ -386,21 +387,34 @@ func MihomoSpeedTest(
 	var lastSampleTime time.Time
 	var sampleTicker *time.Ticker
 	var sampleDone chan struct{}
+	var sampleWg sync.WaitGroup
+	var stopSampleOnce sync.Once
+	stopSampler := func() {
+		stopSampleOnce.Do(func() {
+			if sampleDone != nil {
+				close(sampleDone)
+				sampleWg.Wait()
+			}
+		})
+	}
+	defer stopSampler()
 
 	if speedRecordMode == "peak" {
 		lastSampleTime = readStart
 		lastSampleBytes = 0
 		sampleTicker = time.NewTicker(time.Duration(peakSampleInterval) * time.Millisecond)
 		sampleDone = make(chan struct{})
+		sampleWg.Add(1)
 
 		// 采样协程：按固定间隔计算瞬时速度
 		go func() {
+			defer sampleWg.Done()
 			defer sampleTicker.Stop()
 			for {
 				select {
 				case <-sampleTicker.C:
 					now := time.Now()
-					currentBytes := totalRead
+					currentBytes := atomic.LoadInt64(&totalRead)
 					elapsed := now.Sub(lastSampleTime).Seconds()
 					if elapsed > 0 {
 						// 计算瞬时速度 (MB/s)
@@ -422,7 +436,7 @@ func MihomoSpeedTest(
 
 	for {
 		n, err := resp.Body.Read(buf)
-		totalRead += int64(n)
+		atomic.AddInt64(&totalRead, int64(n))
 		if err != nil {
 			if err == io.EOF {
 				break
@@ -436,10 +450,8 @@ func MihomoSpeedTest(
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				break
 			}
-			if sampleDone != nil {
-				close(sampleDone)
-			}
-			return 0, latency, totalRead, "", nil, fmt.Errorf("read body error: %v", err)
+			stopSampler()
+			return 0, latency, atomic.LoadInt64(&totalRead), "", nil, fmt.Errorf("read body error: %v", err)
 		}
 		// Check timeout explicitly via context
 		select {
@@ -453,20 +465,19 @@ func MihomoSpeedTest(
 
 CalculateSpeed:
 
-	// 停止采样协程
-	if sampleDone != nil {
-		close(sampleDone)
-	}
+	// 停止采样协程并等待其退出，避免读取 peakSpeed 时发生数据竞争
+	stopSampler()
+	finalRead := atomic.LoadInt64(&totalRead)
 
 	duration := time.Since(readStart)
 	if duration.Seconds() == 0 {
-		return 0, latency, totalRead, "", nil, nil
+		return 0, latency, finalRead, "", nil, nil
 	}
 
 	// 最小有效下载量校验（10KB），避免因下载量过小导致速度虚高
 	const minValidBytes int64 = 10 * 1024 // 10KB
-	if totalRead < minValidBytes {
-		return 0, latency, totalRead, "", nil, fmt.Errorf("下载量过小 (%d 字节 < %d 字节)，结果不可靠", totalRead, minValidBytes)
+	if finalRead < minValidBytes {
+		return 0, latency, finalRead, "", nil, fmt.Errorf("下载量过小 (%d 字节 < %d 字节)，结果不可靠", finalRead, minValidBytes)
 	}
 
 	// 根据模式选择返回值
@@ -475,7 +486,7 @@ CalculateSpeed:
 		speed = peakSpeed
 	} else {
 		// 使用平均速度 (MB/s)
-		speed = float64(totalRead) / 1024 / 1024 / duration.Seconds()
+		speed = float64(finalRead) / 1024 / 1024 / duration.Seconds()
 	}
 
 	// 速度测试成功后，如果需要检测落地IP
